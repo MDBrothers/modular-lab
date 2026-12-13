@@ -100,6 +100,12 @@ uv run python benchmarks/bench_qwen4_long_context.py
 
 ---
 
+## Roadmap & TODOs
+
+See [TODO.md](TODO.md) for planned work (OpenAI/OpenCode tool calling & `reasoning_content` streaming, MAX graph caching/full-trunk fusion, WMMA sparse prefill attention, and `max.pipelines` integration).
+
+---
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).

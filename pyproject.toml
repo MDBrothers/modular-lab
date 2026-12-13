@@ -1,0 +1,26 @@
+[project]
+name = "modular-lab"
+version = "0.1.0"
+description = "Portable Mojo 1.4 GGUF, WMMA, and long-context sparse attention kernels + models for Modular MAX"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [
+    { name = "MDBrothers", email = "5275289+MDBrothers@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "max[all]>=27.1.0.dev2026121118",
+    "numpy>=1.26",
+    "tokenizers>=0.20",
+    "gguf>=0.14",
+]
+
+[project.scripts]
+qwen4-serve = "modular_lab.models.qwen4.server:main"
+
+[[tool.uv.index]]
+url = "https://whl.modular.com/nightly/simple/"
+
+[build-system]
+requires = ["uv_build>=0.12.10,<0.13.0"]
+build-backend = "uv_build"

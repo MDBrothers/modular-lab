@@ -1,0 +1,18 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments
+.venv/
+
+# Mojo / MAX compiled artifacts & model weights
+*.mojoc
+*.gguf
+*.safetensors
+*.log
+.DS_Store

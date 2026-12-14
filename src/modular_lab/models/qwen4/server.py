@@ -17,6 +17,7 @@ import io
 import json
 import os
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -452,6 +453,25 @@ class ThinkLoopDetector:
         return None
 
 
+class _RequestCancelled(Exception):
+    """Raised when the HTTP client closes its connection mid-prefill or mid-decode."""
+
+
+def _is_socket_disconnected(sock: socket.socket | None) -> bool:
+    """Return True if the peer TCP socket has closed/EOF'd without blocking."""
+    if sock is None:
+        return False
+    try:
+        readable, _, _ = select.select([sock], [], [], 0.0)
+        if not readable:
+            return False
+        return len(sock.recv(1, socket.MSG_PEEK)) == 0
+    except (BlockingIOError, InterruptedError):
+        return False
+    except (OSError, ValueError):
+        return True
+
+
 class Qwen4EngineServer:
     def __init__(
         self,
@@ -570,16 +590,28 @@ class Qwen4EngineServer:
             print(f"[Qwen4MAX Server] Unloaded '{self.model_id}' and released GPU buffers.", flush=True)
             return {"status": "unloaded", "already_unloaded": False}
 
-    def _acquire_slot_blocking(self, prompt_ids: list[int], has_images: bool, timeout: float = 300.0) -> tuple[Qwen4MAXDecoder, int, int]:
+    def _acquire_slot_blocking(
+        self,
+        prompt_ids: list[int],
+        has_images: bool,
+        timeout: float = 300.0,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> tuple[Qwen4MAXDecoder, int, int]:
         deadline = time.monotonic() + timeout
         while True:
+            if cancel_check is not None and cancel_check():
+                raise _RequestCancelled()
             dec = self.ensure_loaded()
             with self.slot_cond:
                 while self.dec is dec and (self._unloading or all(s.in_use for s in dec.slots)):
+                    if cancel_check is not None and cancel_check():
+                        raise _RequestCancelled()
                     rem = deadline - time.monotonic()
                     if rem <= 0:
                         raise TimeoutError("All inference slots busy")
-                    self.slot_cond.wait(timeout=min(1.0, rem))
+                    self.slot_cond.wait(timeout=min(0.25, rem))
+                if cancel_check is not None and cancel_check():
+                    raise _RequestCancelled()
                 if self.dec is not dec or self._unloading:
                     continue
                 slot_id, matched_len = select_slot_candidate(dec.slots, prompt_ids=prompt_ids, has_images=has_images)
@@ -603,6 +635,7 @@ class Qwen4EngineServer:
         images: list[Image.Image] | None = None,
         formatted_prompt: str | None = None,
         start_in_think: bool = False,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> Iterator[tuple[list[int], dict[str, Any] | None]]:
         """Yields batches of newly committed token IDs with cooperative per-chunk/cycle locking across slots."""
         eos_ids = self.tok.eos_ids
@@ -612,8 +645,9 @@ class Qwen4EngineServer:
         think_end_id = self.tok.vocab.get("</think>")
         loop_det = ThinkLoopDetector(in_think=start_in_think, think_end_id=think_end_id)
 
-        dec, slot_id, matched_len = self._acquire_slot_blocking(prompt_ids, has_images=has_images)
+        dec, slot_id, matched_len = self._acquire_slot_blocking(prompt_ids, has_images=has_images, cancel_check=cancel_check)
         use_mtp = dec.enable_mtp and max_tokens >= 2
+        prefill_done = False
 
         def _yield_gpu() -> None:
             self.lock.release()
@@ -622,6 +656,8 @@ class Qwen4EngineServer:
             finally:
                 self.lock.acquire()
             dec.bind_slot(slot_id)
+            if cancel_check is not None and cancel_check():
+                raise _RequestCancelled()
 
         try:
             with self.lock:
@@ -663,9 +699,12 @@ class Qwen4EngineServer:
                         "total_prompt_tokens": len(prompt_ids),
                     }
                 dec.dev.synchronize()
+                prefill_done = True
                 t_pre = time.perf_counter() - t_pre0
                 slot_pos = dec.pos
                 slot_kv_cap = dec.kv_cap
+                if cancel_check is not None and cancel_check():
+                    raise _RequestCancelled()
 
             recent = list(prompt_ids[-256:])
             first_tok = dec.sample_logits(
@@ -715,6 +754,8 @@ class Qwen4EngineServer:
 
             if not use_mtp:
                 while len(generated) < max_tokens and slot_pos + 2 < dec.max_seq:
+                    if cancel_check is not None and cancel_check():
+                        raise _RequestCancelled()
                     with self.lock:
                         dec.bind_slot(slot_id)
                         logits = dec.step(cur_tok, return_logits=True, sync_mtp=False)
@@ -770,6 +811,8 @@ class Qwen4EngineServer:
                         finish_reason = "stop"
             else:
                 while len(generated) < max_tokens and slot_pos + 4 < dec.max_seq:
+                    if cancel_check is not None and cancel_check():
+                        raise _RequestCancelled()
                     rem = max_tokens - len(generated)
                     if rem <= 1:
                         with self.lock:
@@ -891,6 +934,15 @@ class Qwen4EngineServer:
             }
             self.last_stats = stats
             yield [], stats
+        except _RequestCancelled:
+            print(f"[Qwen4MAX] Client disconnected; cancelling request on slot {slot_id}.", flush=True)
+            with self.lock:
+                if self.dec is dec:
+                    dec.bind_slot(slot_id)
+                    dec.dev.synchronize()
+                    if not prefill_done:
+                        dec.reset_state(shrink_kv=False)
+            raise
         finally:
             with self.slot_cond:
                 if self.dec is dec:
@@ -1133,6 +1185,7 @@ def make_handler(engine: Qwen4EngineServer):
                 images=images or None,
                 formatted_prompt=prompt_str if images else None,
                 start_in_think=(is_chat and effort != "off"),
+                cancel_check=lambda: _is_socket_disconnected(self.connection),
             )
 
             if not stream:
@@ -1143,6 +1196,8 @@ def make_handler(engine: Qwen4EngineServer):
                         all_ids.extend(chunk_ids)
                         if stats is not None:
                             final_stats = stats
+                except (_RequestCancelled, BrokenPipeError, ConnectionResetError):
+                    return
                 except TimeoutError as exc:
                     self._send_json(503, {"error": str(exc)})
                     return
@@ -1239,6 +1294,7 @@ def make_handler(engine: Qwen4EngineServer):
                     })
 
             stopped_by_str = False
+            cancelled = False
             try:
                 for chunk_ids, stats in gen_iter:
                     if chunk_ids and not stopped_by_str:
@@ -1264,33 +1320,41 @@ def make_handler(engine: Qwen4EngineServer):
                                 })
                     if stats is not None:
                         final_stats = stats
+            except (_RequestCancelled, BrokenPipeError, ConnectionResetError):
+                cancelled = True
             finally:
                 gen_iter.close()
 
-            if parser is not None:
-                _emit_chat_events(parser.flush())
-                finish_reason = "tool_calls" if parser.tool_calls_emitted else final_stats.get("finish_reason", "stop")
-            else:
-                finish_reason = final_stats.get("finish_reason", "stop")
+            if cancelled:
+                return
 
-            done_ev: dict[str, Any] = {
-                "id": req_id,
-                "object": "chat.completion.chunk" if is_chat else "text_completion",
-                "created": created,
-                "model": engine.model_id,
-                "choices": [{"index": 0, "delta": {} if is_chat else None, "text": "" if not is_chat else None, "finish_reason": finish_reason}],
-                "timings": final_stats,
-            }
-            if include_usage:
-                n_prompt_tok = int(final_stats.get("prompt_n", len(prompt_ids)))
-                done_ev["usage"] = {
-                    "prompt_tokens": n_prompt_tok,
-                    "completion_tokens": len(all_ids),
-                    "total_tokens": n_prompt_tok + len(all_ids),
+            try:
+                if parser is not None:
+                    _emit_chat_events(parser.flush())
+                    finish_reason = "tool_calls" if parser.tool_calls_emitted else final_stats.get("finish_reason", "stop")
+                else:
+                    finish_reason = final_stats.get("finish_reason", "stop")
+
+                done_ev: dict[str, Any] = {
+                    "id": req_id,
+                    "object": "chat.completion.chunk" if is_chat else "text_completion",
+                    "created": created,
+                    "model": engine.model_id,
+                    "choices": [{"index": 0, "delta": {} if is_chat else None, "text": "" if not is_chat else None, "finish_reason": finish_reason}],
+                    "timings": final_stats,
                 }
-            _write_sse(done_ev)
-            self.wfile.write(b"data: [DONE]\n\n")
-            self.wfile.flush()
+                if include_usage:
+                    n_prompt_tok = int(final_stats.get("prompt_n", len(prompt_ids)))
+                    done_ev["usage"] = {
+                        "prompt_tokens": n_prompt_tok,
+                        "completion_tokens": len(all_ids),
+                        "total_tokens": n_prompt_tok + len(all_ids),
+                    }
+                _write_sse(done_ev)
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
 
     return Handler
 
@@ -1489,12 +1553,34 @@ def make_supervisor_handler(sup: SupervisorServer):
 
         def _proxy(self, method: str, port: int, raw_body: bytes | None = None) -> None:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
+            stop_watch = threading.Event()
+            client_sock = self.connection
+
+            def _abort_upstream() -> None:
+                s = conn.sock
+                if s is not None:
+                    try:
+                        s.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+
+            def _watch_client() -> None:
+                while not stop_watch.wait(0.2):
+                    if _is_socket_disconnected(client_sock):
+                        _abort_upstream()
+                        break
+
             try:
                 headers: dict[str, str] = {}
                 if raw_body is not None:
                     headers["Content-Type"] = self.headers.get("Content-Type", "application/json")
                     headers["Content-Length"] = str(len(raw_body))
                 conn.request(method, self.path, body=raw_body, headers=headers)
+                threading.Thread(target=_watch_client, daemon=True, name="qwen4-proxy-abort").start()
                 resp = conn.getresponse()
                 ctype = resp.getheader("Content-Type") or "application/json"
                 if "text/event-stream" in ctype.lower():
@@ -1518,7 +1604,13 @@ def make_supervisor_handler(sup: SupervisorServer):
                     self.end_headers()
                     self.wfile.write(data)
                     self.wfile.flush()
+            except (http.client.HTTPException, BrokenPipeError, ConnectionResetError, OSError):
+                if _is_socket_disconnected(client_sock):
+                    _abort_upstream()
+                    return
+                raise
             finally:
+                stop_watch.set()
                 conn.close()
 
         def do_GET(self) -> None:

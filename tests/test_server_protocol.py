@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import unittest
 
 import numpy as np
@@ -11,6 +12,7 @@ from modular_lab.models.qwen4.gguf_tokenizer import Qwen4GGUFTokenizer, resolve_
 from modular_lab.models.qwen4.server import (
     ChatStreamParser,
     ThinkLoopDetector,
+    _is_socket_disconnected,
     _pil_to_rgb_composited,
     parse_sampling_params,
     parse_tool_call_block,
@@ -363,6 +365,20 @@ class TestServerProtocol(unittest.TestCase):
         self.assertEqual(rgb.mode, "RGB")
         self.assertEqual(rgb.getpixel((0, 0)), (32, 34, 40))
         self.assertEqual(rgb.getpixel((1, 1)), (200, 150, 50))
+
+    def test_socket_disconnect_detection(self):
+        a, b = socket.socketpair()
+        try:
+            self.assertFalse(_is_socket_disconnected(a))
+            b.close()
+            self.assertTrue(_is_socket_disconnected(a))
+            self.assertFalse(_is_socket_disconnected(None))
+        finally:
+            a.close()
+            try:
+                b.close()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

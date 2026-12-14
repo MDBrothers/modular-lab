@@ -191,6 +191,12 @@ def _coerce_param_value(raw_val: str, schema_type: str | None = None) -> Any:
     if schema_type == "string":
         return val
     stripped = val.strip()
+    if schema_type == "boolean":
+        low = stripped.lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
     if schema_type in ("integer", "number", "boolean", "array", "object"):
         try:
             return json.loads(stripped)
@@ -361,6 +367,81 @@ class ChatStreamParser:
         return events
 
 
+class ThinkLoopDetector:
+    """Detect pathological repetition loops in <think> or response tokens and break cleanly."""
+
+    def __init__(
+        self,
+        in_think: bool,
+        think_end_id: int | None,
+        min_think_tokens: int = 192,
+        window: int = 256,
+        ngram: int = 12,
+        ngram_repeats: int = 5,
+        exact_periods: int = 4,
+        post_think_periods: int = 6,
+    ):
+        self.in_think = bool(in_think)
+        self.think_end_id = think_end_id
+        self.min_think_tokens = int(min_think_tokens)
+        self.window = int(window)
+        self.ngram = int(ngram)
+        self.ngram_repeats = int(ngram_repeats)
+        self.exact_periods = int(exact_periods)
+        self.post_think_periods = int(post_think_periods)
+        self.think_broken = False
+        self.tokens: list[int] = []
+        self.phase_tokens: list[int] = []
+
+    @staticmethod
+    def _has_exact_tail_repeat(seq: list[int], min_period: int, max_period: int, repeats: int) -> bool:
+        n = len(seq)
+        for p in range(min_period, max_period + 1):
+            need = p * repeats
+            if n < need:
+                break
+            tail = seq[n - need :]
+            block = tail[-p:]
+            if tail == block * repeats:
+                return True
+        return False
+
+    def feed(self, tok_id: int) -> str | None:
+        self.tokens.append(tok_id)
+        if self.in_think and self.think_end_id is not None and tok_id == self.think_end_id:
+            self.in_think = False
+            self.phase_tokens = []
+            return None
+
+        self.phase_tokens.append(tok_id)
+        if len(self.phase_tokens) > self.window * 2:
+            self.phase_tokens = self.phase_tokens[-self.window :]
+
+        if self.in_think and not self.think_broken and len(self.phase_tokens) >= self.min_think_tokens:
+            tail_win = self.phase_tokens[-self.window :]
+            loop_hit = self._has_exact_tail_repeat(tail_win, 4, 64, self.exact_periods)
+            if not loop_hit and len(tail_win) >= self.ngram * self.ngram_repeats:
+                counts: dict[tuple[int, ...], int] = {}
+                k = self.ngram
+                for i in range(len(tail_win) - k + 1):
+                    g = tuple(tail_win[i : i + k])
+                    c = counts.get(g, 0) + 1
+                    if c >= self.ngram_repeats:
+                        loop_hit = True
+                        break
+                    counts[g] = c
+            if loop_hit:
+                self.think_broken = True
+                self.in_think = False
+                self.phase_tokens = []
+                return "close_think"
+        elif not self.in_think and len(self.phase_tokens) >= 128:
+            tail_win = self.phase_tokens[-self.window :]
+            if self._has_exact_tail_repeat(tail_win, 4, 48, self.post_think_periods):
+                return "stop"
+        return None
+
+
 class Qwen4EngineServer:
     def __init__(
         self,
@@ -374,6 +455,7 @@ class Qwen4EngineServer:
         mmproj_path: str | None = None,
         num_slots: int = 4,
         cache_dir: str | None = DEFAULT_CACHE_DIR,
+        idle_shrink_s: float | None = None,
     ):
         self.shards = list(shards)
         self.model_id = model_id
@@ -385,6 +467,9 @@ class Qwen4EngineServer:
         self.mmproj_path = mmproj_path
         self.num_slots = max(1, int(num_slots))
         self.cache_dir = cache_dir if cache_dir and str(cache_dir).strip() else None
+        if idle_shrink_s is None:
+            idle_shrink_s = float(os.environ.get("QWEN4_IDLE_SHRINK_S", "900"))
+        self.idle_shrink_s = max(0.0, float(idle_shrink_s))
 
         self.lock = threading.Lock()
         self.slot_cond = threading.Condition()
@@ -394,6 +479,25 @@ class Qwen4EngineServer:
 
         self.dec: Qwen4MAXDecoder | None = self._create_decoder()
         self.tok = Qwen4GGUFTokenizer(self.dec.loader)
+        if self.idle_shrink_s > 0:
+            threading.Thread(target=self._idle_slot_sweeper, daemon=True, name="qwen4-slot-sweeper").start()
+
+    def _idle_slot_sweeper(self) -> None:
+        while True:
+            time.sleep(60.0)
+            dec = self.dec
+            if dec is None or self._unloading:
+                continue
+            try:
+                with self.slot_cond:
+                    if self.dec is not dec or self._unloading:
+                        continue
+                    with self.lock:
+                        shrunk = dec.shrink_idle_slots(max_idle_s=self.idle_shrink_s)
+                if shrunk:
+                    print(f"[Qwen4MAX Server] Shrunk idle oversized KV slot(s) {shrunk} -> {dec.initial_kv_cap}.", flush=True)
+            except Exception as exc:
+                print(f"[Qwen4MAX Server] Idle slot sweeper warning: {exc}", flush=True)
 
     def _create_decoder(self) -> Qwen4MAXDecoder:
         return Qwen4MAXDecoder(
@@ -488,12 +592,15 @@ class Qwen4EngineServer:
         stop_strings: list[str] | None = None,
         images: list[Image.Image] | None = None,
         formatted_prompt: str | None = None,
+        start_in_think: bool = False,
     ) -> Iterator[tuple[list[int], dict[str, Any] | None]]:
         """Yields batches of newly committed token IDs with cooperative per-chunk/cycle locking across slots."""
         eos_ids = self.tok.eos_ids
         stop_strings = stop_strings or []
         rng = np.random.default_rng(seed)
         has_images = bool(images)
+        think_end_id = self.tok.vocab.get("</think>")
+        loop_det = ThinkLoopDetector(in_think=start_in_think, think_end_id=think_end_id)
 
         dec, slot_id, matched_len = self._acquire_slot_blocking(prompt_ids, has_images=has_images)
         use_mtp = dec.enable_mtp and max_tokens >= 2
@@ -570,6 +677,7 @@ class Qwen4EngineServer:
             if first_tok not in eos_ids:
                 generated.append(first_tok)
                 recent.append(first_tok)
+                loop_det.feed(first_tok)
                 yield [first_tok], None
             else:
                 stats = {
@@ -619,13 +727,33 @@ class Qwen4EngineServer:
                         break
                     generated.append(nxt)
                     recent.append(nxt)
-                    cur_tok = nxt
                     yield [nxt], None
                     if stop_strings:
                         acc_text = self.tok.decode_raw(generated)
                         if any(s in acc_text for s in stop_strings):
                             finish_reason = "stop"
                             break
+                    action = loop_det.feed(nxt)
+                    if action == "stop":
+                        print(f"[Qwen4MAX] Repetition circuit breaker stopped slot {slot_id} (pos={slot_pos}).", flush=True)
+                        finish_reason = "stop"
+                        break
+                    if action == "close_think":
+                        print(f"[Qwen4MAX] Think-loop breaker injecting </think> on slot {slot_id} (pos={slot_pos}).", flush=True)
+                        if think_end_id is not None and len(generated) < max_tokens:
+                            with self.lock:
+                                dec.bind_slot(slot_id)
+                                dec.step(nxt, return_logits=False, sync_mtp=False)
+                                slot_pos = dec.pos
+                            generated.append(think_end_id)
+                            recent.append(think_end_id)
+                            yield [think_end_id], None
+                            cur_tok = think_end_id
+                            time.sleep(0)
+                            continue
+                        finish_reason = "stop"
+                        break
+                    cur_tok = nxt
                     time.sleep(0)
                 else:
                     if len(generated) < max_tokens:
@@ -680,6 +808,7 @@ class Qwen4EngineServer:
 
                     batch_out: list[int] = []
                     hit_stop = False
+                    loop_action: str | None = None
                     for t_id in emitted:
                         if t_id in eos_ids:
                             hit_stop = True
@@ -692,6 +821,14 @@ class Qwen4EngineServer:
                         generated.append(t_id)
                         recent.append(t_id)
                         batch_out.append(t_id)
+                        act = loop_det.feed(t_id)
+                        if act == "stop":
+                            print(f"[Qwen4MAX] Repetition circuit breaker stopped slot {slot_id} (pos={slot_pos}).", flush=True)
+                            hit_stop = True
+                            finish_reason = "stop"
+                            break
+                        if act == "close_think":
+                            loop_action = "close_think"
                     if batch_out:
                         yield batch_out, None
                     if hit_stop:
@@ -701,6 +838,21 @@ class Qwen4EngineServer:
                         if any(s in acc_text for s in stop_strings):
                             finish_reason = "stop"
                             break
+                    if loop_action == "close_think":
+                        print(f"[Qwen4MAX] Think-loop breaker injecting </think> on slot {slot_id} (pos={slot_pos}).", flush=True)
+                        if think_end_id is not None and len(generated) < max_tokens:
+                            with self.lock:
+                                dec.bind_slot(slot_id)
+                                dec.step(emitted[-1], return_logits=False, sync_mtp=True)
+                                slot_pos = dec.pos
+                            generated.append(think_end_id)
+                            recent.append(think_end_id)
+                            yield [think_end_id], None
+                            cur_tok = think_end_id
+                            time.sleep(0)
+                            continue
+                        finish_reason = "stop"
+                        break
                     cur_tok = emitted[-1]
                     time.sleep(0)
 
@@ -869,6 +1021,23 @@ def make_handler(engine: Qwen4EngineServer):
                 self._handle_cache_op(save=False, body=body)
                 return
 
+            if path == "/slots/reset":
+                raw_slot = body.get("slot")
+                slot_id = int(raw_slot) if raw_slot is not None else None
+                shrink_kv = bool(body.get("shrink_kv", True))
+                dec = engine.dec
+                if dec is None:
+                    self._send_json(200, {"loaded": False, "reset": [], "skipped_in_use": []})
+                    return
+                try:
+                    with engine.slot_cond:
+                        with engine.lock:
+                            res = dec.reset_slots(slot_id=slot_id, shrink_kv=shrink_kv)
+                    self._send_json(200, {"loaded": True, **res})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
             is_chat = path == "/v1/chat/completions"
             if not is_chat and path != "/v1/completions":
                 self._send_json(404, {"error": f"Unknown path {path}"})
@@ -953,6 +1122,7 @@ def make_handler(engine: Qwen4EngineServer):
                 stop_strings=stop_strings,
                 images=images or None,
                 formatted_prompt=prompt_str if images else None,
+                start_in_think=(is_chat and effort != "off"),
             )
 
             if not stream:
@@ -1425,6 +1595,17 @@ def make_supervisor_handler(sup: SupervisorServer):
                     port = sup.begin_request()
                 except Exception as exc:
                     self._send_json(503, {"error": f"Failed to start worker: {exc}"})
+                    return
+                try:
+                    self._proxy("POST", port, raw_body=raw_body)
+                finally:
+                    sup.end_request()
+                return
+
+            if path == "/slots/reset":
+                port = sup.begin_if_loaded()
+                if port is None:
+                    self._send_json(200, {"loaded": False, "reset": [], "skipped_in_use": []})
                     return
                 try:
                     self._proxy("POST", port, raw_body=raw_body)

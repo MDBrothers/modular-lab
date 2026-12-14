@@ -1263,11 +1263,15 @@ def _compute_mef_fingerprint(
     prefill_chunk: int,
     prefill_wmma_chunk: int,
     has_vision: bool = False,
+    prefill_wmma_mid_chunk: int = 128,
 ) -> str:
     h = hashlib.sha256()
     max_ver = str(getattr(max_engine, "__version__", "unknown"))
     dev_sig = f"{dev!r}|{getattr(dev, 'label', '')}|{getattr(dev, 'architecture_name', '')}"
-    h.update(f"{max_ver}|{dev_sig}|mtp={enable_mtp}|m4={enable_m4}|mp={prefill_chunk}|wmma={prefill_wmma_chunk}|vis={has_vision}|".encode())
+    h.update(
+        f"{max_ver}|{dev_sig}|mtp={enable_mtp}|m4={enable_m4}|mp={prefill_chunk}|"
+        f"wmma={prefill_wmma_chunk}|wmma_mid={prefill_wmma_mid_chunk}|vis={has_vision}|".encode()
+    )
     for fp in sorted(CUSTOM_OPS_DIR.glob("*.mojo")):
         h.update(fp.name.encode())
         h.update(fp.read_bytes())
@@ -1356,10 +1360,12 @@ class Qwen4MAXDecoder:
         warm_ple_async: bool = False,
         mmproj_path: str | Path | None = None,
         num_slots: int = 1,
+        prefill_wmma_mid_chunk: int = 128,
     ):
         self.dev = Accelerator()
         self.cpu_dev = Buffer.from_numpy(np.zeros(1, dtype=np.uint8)).device
         self.prefill_chunk = 16
+        self.prefill_wmma_mid_chunk = int(prefill_wmma_mid_chunk)
         self.prefill_wmma_chunk = 512
         self.max_seq = max(64, ((int(max_seq) + 63) // 64) * 64)
         self.initial_kv_cap = min(self.max_seq, max(256, ((int(initial_kv_cap) + 63) // 64) * 64))
@@ -1409,12 +1415,19 @@ class Qwen4MAXDecoder:
             self.gdn_mp_model = sess.load(_build_gdn_layer_graph(M=self.prefill_chunk, verify_snapshots=False))
             self.attn_mp_model = sess.load(_build_attn_layer_graph(M=self.prefill_chunk))
 
-            # Stage 7/8: M=512 Fused Dequant-WMMA + WY-GDN + WMMA-16 MoE + QSA Sparse prefill graphs!
+            # Stage 7/8 + Mid-tier: M=512 & M=128 Fused Dequant-WMMA + WY-GDN + QSA Sparse prefill graphs!
             self.ple_wmma_model = sess.load(_build_ple_graph(M=self.prefill_wmma_chunk))
             self.gdn_wmma_model = sess.load(_build_gdn_wmma_prefill_graph(M=self.prefill_wmma_chunk))
             self.attn_wmma_model = sess.load(_build_attn_wmma_prefill_graph(M=self.prefill_wmma_chunk))
             self._gdn_conv_scratch = Buffer.from_numpy(
                 np.zeros((self.prefill_wmma_chunk, GDN_CONV_C), dtype=np.float32)
+            ).to(self.dev)
+
+            self.ple_wmma_mid_model = sess.load(_build_ple_graph(M=self.prefill_wmma_mid_chunk))
+            self.gdn_wmma_mid_model = sess.load(_build_gdn_wmma_prefill_graph(M=self.prefill_wmma_mid_chunk))
+            self.attn_wmma_mid_model = sess.load(_build_attn_wmma_prefill_graph(M=self.prefill_wmma_mid_chunk))
+            self._gdn_conv_scratch_mid = Buffer.from_numpy(
+                np.zeros((self.prefill_wmma_mid_chunk, GDN_CONV_C), dtype=np.float32)
             ).to(self.dev)
 
             # Tiny GPU-to-GPU prefix copy graphs for zero-recompile dynamic paged KV growth!
@@ -1441,6 +1454,7 @@ class Qwen4MAXDecoder:
                 self.mtp_draft_model = sess.load(_build_mtp_graph(emit_logits=True))
                 self.mtp_kv_model = sess.load(_build_mtp_graph(emit_logits=False))
                 self.mtp_kv_m16_model = sess.load(_build_mtp_kv_prefill_graph(M=self.prefill_chunk))
+                self.mtp_kv_mid_model = sess.load(_build_mtp_kv_prefill_graph(M=self.prefill_wmma_mid_chunk))
                 self.mtp_kv_m128_model = sess.load(_build_mtp_kv_prefill_graph(M=self.prefill_wmma_chunk))
 
             if self.has_vision:
@@ -1457,7 +1471,7 @@ class Qwen4MAXDecoder:
             root_dir = Path(mef_cache_dir).expanduser().resolve()
             fp = _compute_mef_fingerprint(
                 self.dev, self.enable_mtp, self.enable_m4, self.prefill_chunk, self.prefill_wmma_chunk,
-                has_vision=self.has_vision,
+                has_vision=self.has_vision, prefill_wmma_mid_chunk=self.prefill_wmma_mid_chunk,
             )
             cache_dir = root_dir / fp
             manifest = cache_dir / "manifest.json"
@@ -1929,6 +1943,7 @@ class Qwen4MAXDecoder:
 
     def slot_stats(self) -> list[dict[str, Any]]:
         self._sync_bound_slot()
+        now = time.monotonic()
         return [
             {
                 "slot_id": s.slot_id,
@@ -1940,9 +1955,60 @@ class Qwen4MAXDecoder:
                 "has_images": s.has_images,
                 "checkpoints": len(s.checkpoints),
                 "history_len": len(s.history_tokens),
+                "idle_s": round(max(0.0, now - s.last_used), 1) if (not s.in_use and s.last_used > 0) else 0.0,
             }
             for s in self.slots
         ]
+
+    def reset_slots(self, slot_id: int | None = None, shrink_kv: bool = True) -> dict[str, Any]:
+        """Reset idle KV/recurrent state on one or all slots, optionally shrinking back to initial_kv_cap."""
+        self._sync_bound_slot()
+        if slot_id is not None:
+            sid = int(slot_id)
+            if not (0 <= sid < len(self.slots)):
+                raise ValueError(f"Invalid slot_id={sid} for num_slots={len(self.slots)}")
+            targets = [self.slots[sid]]
+        else:
+            targets = list(self.slots)
+
+        orig_sid = self._bound_slot_id
+        reset_ids: list[int] = []
+        skipped: list[int] = []
+        for s in targets:
+            if s.in_use:
+                skipped.append(s.slot_id)
+                continue
+            if s.kv_cap > 0:
+                self.bind_slot(s.slot_id)
+                self.reset_state(shrink_kv=shrink_kv)
+                s.has_images = False
+                reset_ids.append(s.slot_id)
+        if 0 <= orig_sid < len(self.slots) and orig_sid not in reset_ids and self.slots[orig_sid].kv_cap > 0:
+            self.bind_slot(orig_sid)
+        self._sync_bound_slot()
+        return {"reset": reset_ids, "skipped_in_use": skipped}
+
+    def shrink_idle_slots(self, max_idle_s: float = 900.0, min_kv_cap: int = 65536) -> list[int]:
+        """Shrink oversized idle KV slots (e.g. 256K -> initial_kv_cap) after `max_idle_s` of inactivity."""
+        if max_idle_s <= 0:
+            return []
+        self._sync_bound_slot()
+        now = time.monotonic()
+        orig_sid = self._bound_slot_id
+        shrunk: list[int] = []
+        for s in self.slots:
+            if s.in_use or s.kv_cap <= min_kv_cap or s.last_used <= 0.0:
+                continue
+            if (now - s.last_used) >= max_idle_s:
+                self.bind_slot(s.slot_id)
+                self.reset_state(shrink_kv=True)
+                s.has_images = False
+                shrunk.append(s.slot_id)
+        if 0 <= orig_sid < len(self.slots) and orig_sid not in shrunk and self.slots[orig_sid].kv_cap > 0:
+            self.bind_slot(orig_sid)
+        if shrunk:
+            self._sync_bound_slot()
+        return shrunk
 
     def _qsa_args(self, il: int | None) -> list[Buffer]:
         c = self.mtp_qsa_cache if il is None else self.qsa_caches[il]
@@ -2192,7 +2258,7 @@ class Qwen4MAXDecoder:
         self._bound_slot_id = -1
         for attr in (
             "qsa_caches", "mtp_qsa_cache", "gdn_conv_states", "gdn_ssm_states", "ple_conv_hist",
-            "mtp_pending_h", "_checkpoints", "_score_scratches", "_sel_scratch", "_gdn_conv_scratch",
+            "mtp_pending_h", "_checkpoints", "_score_scratches", "_sel_scratch", "_gdn_conv_scratch", "_gdn_conv_scratch_mid",
             "gdn_conv_snap0", "gdn_conv_snap1", "gdn_conv_snap2",
             "gdn_ssm_snap0", "gdn_ssm_snap1", "gdn_ssm_snap2",
             "_pos_cache", "_pos2_cache", "_offs_m1", "_offs_m3", "_offs_m4", "_offs_mp", "_zero_streams",
@@ -2281,10 +2347,20 @@ class Qwen4MAXDecoder:
         self.pos += C
         return streams, e_tok
 
-    def _run_trunk_wmma(self, token_ids: list[int]) -> tuple[Buffer, np.ndarray]:
-        """Stage 7/8: Run 40-layer Hybrid WMMA + WMMA-16 MoE + QSA Sparse trunk on 512 tokens!"""
-        W = self.prefill_wmma_chunk
+    def _run_trunk_wmma(self, token_ids: list[int], chunk_size: int | None = None) -> tuple[Buffer, np.ndarray]:
+        """Stage 7/8 + Mid-tier: Run 40-layer Hybrid WMMA + QSA Sparse trunk on 512 or 128 tokens!"""
+        W = self.prefill_wmma_chunk if chunk_size is None else int(chunk_size)
         assert len(token_ids) == W
+        if W == self.prefill_wmma_chunk:
+            ple_m, gdn_m, attn_m, scratch = (
+                self.ple_wmma_model, self.gdn_wmma_model, self.attn_wmma_model, self._gdn_conv_scratch
+            )
+        elif W == self.prefill_wmma_mid_chunk:
+            ple_m, gdn_m, attn_m, scratch = (
+                self.ple_wmma_mid_model, self.gdn_wmma_mid_model, self.attn_wmma_mid_model, self._gdn_conv_scratch_mid
+            )
+        else:
+            raise ValueError(f"Unsupported WMMA chunk size {W}")
         self._ensure_kv_capacity(self.pos + W)
         e_tok = self.loader.lookup_token_embd(token_ids)
         e_ple = self.loader.lookup_ple_embd(token_ids, prev_tokens=self.history_tokens)
@@ -2296,26 +2372,31 @@ class Qwen4MAXDecoder:
 
         for il in range(N_LAYERS):
             if il == PLE_LAYER:
-                streams, self.ple_conv_hist = self.ple_wmma_model.execute(streams, ple_b, self.ple_conv_hist, *self.ple_weights)
+                streams, self.ple_conv_hist = ple_m.execute(streams, ple_b, self.ple_conv_hist, *self.ple_weights)
             if il in FULL_ATTN_LAYERS:
-                (streams,) = self.attn_wmma_model.execute(streams, *self._qsa_args(il), pos_b, *self.layer_weights_wmma[il])
+                (streams,) = attn_m.execute(streams, *self._qsa_args(il), pos_b, *self.layer_weights_wmma[il])
             else:
-                (streams,) = self.gdn_wmma_model.execute(
+                (streams,) = gdn_m.execute(
                     streams, self.gdn_conv_states[il], self.gdn_ssm_states[il],
-                    self._gdn_conv_scratch, *self.layer_weights_wmma[il]
+                    scratch, *self.layer_weights_wmma[il]
                 )
         self.pos += W
         return streams, e_tok
 
     def _run_mtp_kv_batch(self, streams_c: Buffer, e_tok_c: np.ndarray, p_start: int, C: int) -> Buffer:
-        """Populate Layer-40 MTP INT8 KV + QSA Indexer Pool for a batch of C (16 or 512) tokens!"""
+        """Populate Layer-40 MTP INT8 KV + QSA Indexer Pool for a batch of C (16, 128, or 512) tokens!"""
         s_u16 = np.from_dlpack(streams_c.view(DType.uint16, (C, HC, H)).to(self.cpu_dev)).copy()
         prev_u16 = np.from_dlpack(self.mtp_pending_h.view(DType.uint16, (1, HC, H)).to(self.cpu_dev)).copy()
         h_batch_u16 = np.ascontiguousarray(np.concatenate([prev_u16, s_u16[:-1]], axis=0))
         h_batch = Buffer.from_dlpack(h_batch_u16).view(DType.bfloat16, (C, HC, H)).to(self.dev)
         e_batch = self._to_bf16(e_tok_c)
         pos_b = self._pos_buf(p_start)
-        model = self.mtp_kv_m128_model if C == self.prefill_wmma_chunk else self.mtp_kv_m16_model
+        if C == self.prefill_wmma_chunk:
+            model = self.mtp_kv_m128_model
+        elif C == self.prefill_wmma_mid_chunk:
+            model = self.mtp_kv_mid_model
+        else:
+            model = self.mtp_kv_m16_model
         model.execute(e_batch, h_batch, *self._qsa_args(None), pos_b, *self.mtp_kv_prefill_weights)
         self.mtp_pending_h = Buffer.from_dlpack(np.ascontiguousarray(s_u16[C - 1 : C])).view(
             DType.bfloat16, (1, HC, H)
@@ -2331,11 +2412,12 @@ class Qwen4MAXDecoder:
         emit_logits: bool = True,
         yield_hook: Callable[[], None] | None = None,
     ) -> np.ndarray | None:
-        """Fast hybrid prompt prefill (M=512 WMMA -> M=16 -> M=1 tail) -> logits [VOCAB] for last token!"""
+        """Fast hybrid prompt prefill (M=512 -> M=128 WMMA -> M=16 -> M=1 tail) -> logits [VOCAB] for last token!"""
         assert len(token_ids) >= 1
         n = len(token_ids)
         self._ensure_kv_capacity(self.pos + n + 8)
         W = self.prefill_wmma_chunk
+        WM = self.prefill_wmma_mid_chunk
         C = self.prefill_chunk
         idx = 0
         last_streams: Buffer | None = None
@@ -2343,8 +2425,13 @@ class Qwen4MAXDecoder:
         if not (self.enable_mtp and sync_mtp):
             if use_wmma:
                 while idx + W <= n:
-                    last_streams, _ = self._run_trunk_wmma(token_ids[idx : idx + W])
+                    last_streams, _ = self._run_trunk_wmma(token_ids[idx : idx + W], chunk_size=W)
                     idx += W
+                    if yield_hook is not None and idx < n:
+                        yield_hook()
+                while idx + WM <= n:
+                    last_streams, _ = self._run_trunk_wmma(token_ids[idx : idx + WM], chunk_size=WM)
+                    idx += WM
                     if yield_hook is not None and idx < n:
                         yield_hook()
             mp_chunks = 0
@@ -2367,14 +2454,22 @@ class Qwen4MAXDecoder:
             (logits_b,) = self.head_model.execute(last_streams, *self.head_weights)
             return np.from_dlpack(logits_b.to(self.cpu_dev))[0].copy()
 
-        # With MTP enabled: M=512 WMMA + batched WMMA MTP-KV fill -> M=16 -> M=1 tail!
+        # With MTP enabled: M=512 -> M=128 WMMA + batched WMMA MTP-KV fill -> M=16 -> M=1 tail!
         if use_wmma:
             while idx + W <= n:
                 chunk = token_ids[idx : idx + W]
                 p_start = self.pos
-                streams_w, e_tok_w = self._run_trunk_wmma(chunk)
+                streams_w, e_tok_w = self._run_trunk_wmma(chunk, chunk_size=W)
                 last_streams = self._run_mtp_kv_batch(streams_w, e_tok_w, p_start, W)
                 idx += W
+                if yield_hook is not None and idx < n:
+                    yield_hook()
+            while idx + WM <= n:
+                chunk = token_ids[idx : idx + WM]
+                p_start = self.pos
+                streams_w, e_tok_w = self._run_trunk_wmma(chunk, chunk_size=WM)
+                last_streams = self._run_mtp_kv_batch(streams_w, e_tok_w, p_start, WM)
+                idx += WM
                 if yield_hook is not None and idx < n:
                     yield_hook()
 

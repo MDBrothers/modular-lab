@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from modular_lab.models.qwen4.decoder import _compute_mef_fingerprint, select_slot_candidate
+from modular_lab.models.qwen4.decoder import Qwen4MAXDecoder, _compute_mef_fingerprint, select_slot_candidate
 from modular_lab.models.qwen4.server import (
     SupervisorServer,
     _pick_free_port,
@@ -93,7 +93,53 @@ class TestSlotsAndSnapshots(unittest.TestCase):
         fp1 = _compute_mef_fingerprint(dev, True, False, 16, 512, has_vision=True)
         fp2 = _compute_mef_fingerprint(dev, True, False, 16, 512, has_vision=False)
         self.assertNotEqual(fp1, fp2)
+        fp3 = _compute_mef_fingerprint(dev, True, False, 16, 512, has_vision=True, prefill_wmma_mid_chunk=64)
+        self.assertNotEqual(fp1, fp3)
         self.assertEqual(fp1, _compute_mef_fingerprint(dev, True, False, 16, 512, has_vision=True))
+
+    def test_reset_and_shrink_idle_slots(self):
+        import time as _time
+
+        class _FakeDecoder:
+            reset_slots = Qwen4MAXDecoder.reset_slots
+            shrink_idle_slots = Qwen4MAXDecoder.shrink_idle_slots
+
+            def __init__(self):
+                now = _time.monotonic()
+                self.num_slots = 4
+                self._bound_slot_id = 0
+                self.slots = [
+                    _MockSlot(slot_id=0, kv_cap=262144, in_use=False, last_used=now - 1200.0, has_images=True),
+                    _MockSlot(slot_id=1, kv_cap=262144, in_use=False, last_used=now - 30.0, has_images=False),
+                    _MockSlot(slot_id=2, kv_cap=262144, in_use=True, last_used=now - 2000.0, has_images=False),
+                    _MockSlot(slot_id=3, kv_cap=0, in_use=False, last_used=0.0, has_images=False),
+                ]
+                self.sync_calls = 0
+
+            def _sync_bound_slot(self):
+                self.sync_calls += 1
+
+            def bind_slot(self, sid: int):
+                self._bound_slot_id = sid
+
+            def reset_state(self, shrink_kv: bool = True):
+                s = self.slots[self._bound_slot_id]
+                if shrink_kv:
+                    s.kv_cap = 4096
+                s.has_images = False
+
+        dec = _FakeDecoder()
+        shrunk = dec.shrink_idle_slots(max_idle_s=900.0, min_kv_cap=65536)
+        self.assertEqual(shrunk, [0])
+        self.assertEqual(dec.slots[0].kv_cap, 4096)
+        self.assertEqual(dec.slots[1].kv_cap, 262144)  # recent idle untouched
+        self.assertEqual(dec.slots[2].kv_cap, 262144)  # in_use untouched
+
+        res = dec.reset_slots(shrink_kv=True)
+        self.assertEqual(res["reset"], [0, 1])
+        self.assertEqual(res["skipped_in_use"], [2])
+        self.assertEqual(dec.slots[1].kv_cap, 4096)
+        self.assertFalse(dec.slots[0].has_images)
 
     def test_supervisor_lifecycle_sse_and_auto_reload(self):
         dummy_worker = """

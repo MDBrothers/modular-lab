@@ -8,7 +8,12 @@ import numpy as np
 
 from modular_lab.models.qwen4.decoder import Qwen4MAXDecoder, _compute_mef_fingerprint
 from modular_lab.models.qwen4.gguf_tokenizer import Qwen4GGUFTokenizer, resolve_reasoning_effort
-from modular_lab.models.qwen4.server import ChatStreamParser, parse_sampling_params, parse_tool_call_block
+from modular_lab.models.qwen4.server import (
+    ChatStreamParser,
+    ThinkLoopDetector,
+    parse_sampling_params,
+    parse_tool_call_block,
+)
 
 
 class _DummyField:
@@ -295,6 +300,58 @@ class TestServerProtocol(unittest.TestCase):
             "presence_penalty": 0.0,
             "seed": 7,
         })
+
+    def test_boolean_coercion_and_think_loop_detector(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "appliance-media_media_status",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "dry-run": {"type": "boolean"},
+                            "verbose": {"type": "boolean"},
+                            "label": {"type": "string"},
+                        },
+                    },
+                },
+            }
+        ]
+        block = (
+            "\n<function=appliance-media_media_status>\n"
+            "<parameter=dry-run>\nTrue\n</parameter>\n"
+            "<parameter=verbose>\nFALSE\n</parameter>\n"
+            "<parameter=label>\nTrue\n</parameter>\n"
+            "</function>\n"
+        )
+        calls = parse_tool_call_block(block, tools)
+        self.assertEqual(len(calls), 1)
+        args = json.loads(calls[0]["function"]["arguments"])
+        self.assertIs(args["dry-run"], True)
+        self.assertIs(args["verbose"], False)
+        self.assertEqual(args["label"], "True")
+
+        # 1) Normal non-repetitive thinking should not trigger
+        det = ThinkLoopDetector(in_think=True, think_end_id=999)
+        for tid in range(100, 320):
+            self.assertIsNone(det.feed(tid))
+
+        # 2) Repeated 12-token phrase inside <think> triggers close_think and disarms
+        phrase = list(range(500, 512))
+        actions = [det.feed(tid) for _ in range(10) for tid in phrase]
+        self.assertIn("close_think", actions)
+        self.assertFalse(det.in_think)
+
+        # 3) Explicit </think> disarms <think> phase, while post-think exact period loop triggers stop
+        det2 = ThinkLoopDetector(in_think=True, think_end_id=999)
+        for tid in range(10, 40):
+            self.assertIsNone(det2.feed(tid))
+        self.assertIsNone(det2.feed(999))
+        self.assertFalse(det2.in_think)
+        post_phrase = [42, 43, 44, 45, 46]
+        post_actions = [det2.feed(tid) for _ in range(30) for tid in post_phrase]
+        self.assertIn("stop", post_actions)
 
 
 if __name__ == "__main__":

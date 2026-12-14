@@ -2,6 +2,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from dataclasses import dataclass, field
@@ -220,6 +221,33 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
             self.assertEqual(r2["choices"][0]["message"]["content"], "reloaded-ok")
             self.assertEqual(_get("/models")["data"][0]["status"]["value"], "loaded")
             self.assertNotEqual(sup._proc.pid, pid1)
+
+            # GPU hold keeps worker unloaded during concurrent requests until /models/release
+            ures2 = json.loads(_post("/models/unload?wait=1&hold_s=30&reason=media-mcp", {}))
+            self.assertEqual(ures2["status"], "unloaded")
+            self.assertTrue(ures2["held"])
+            self.assertIsNone(sup._proc)
+            h_held = _get("/health")
+            self.assertFalse(h_held["loaded"])
+            self.assertTrue(h_held["held"])
+
+            result_box = {}
+
+            def _blocked_call():
+                result_box["resp"] = json.loads(_post("/v1/chat/completions", {"stream": False, "messages": []}))
+
+            bt = threading.Thread(target=_blocked_call, daemon=True)
+            bt.start()
+            time.sleep(0.6)
+            self.assertIsNone(sup._proc)
+            self.assertNotIn("resp", result_box)
+
+            rel = json.loads(_post("/models/release", {}))
+            self.assertEqual(rel["status"], "released")
+            self.assertTrue(rel["was_held"])
+            bt.join(timeout=10.0)
+            self.assertEqual(result_box["resp"]["choices"][0]["message"]["content"], "reloaded-ok")
+            self.assertTrue(_get("/health")["loaded"])
         finally:
             httpd.shutdown()
             httpd.server_close()

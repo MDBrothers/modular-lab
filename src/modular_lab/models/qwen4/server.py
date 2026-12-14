@@ -1370,6 +1370,10 @@ class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+class _GPUHeldError(RuntimeError):
+    """Raised when GPU is temporarily held by an external media service."""
+
+
 class SupervisorServer:
     """Lightweight CPU HTTP proxy that supervises the GPU worker subprocess for clean ROCm unload/reload."""
 
@@ -1394,9 +1398,43 @@ class SupervisorServer:
         self._worker_ready = False
         self._unloading = False
         self._in_flight = 0
+        self._hold_until = 0.0
+        self._hold_reason = ""
         self.last_stats: dict[str, Any] = {}
         if load_on_start:
             self.ensure_worker()
+
+    def _is_held_locked(self) -> bool:
+        if self._hold_until <= 0.0:
+            return False
+        if time.monotonic() >= self._hold_until:
+            self._hold_until = 0.0
+            self._hold_reason = ""
+            return False
+        return True
+
+    @property
+    def is_held(self) -> bool:
+        with self.cond:
+            return self._is_held_locked()
+
+    @property
+    def hold_remaining_s(self) -> float:
+        with self.cond:
+            if not self._is_held_locked():
+                return 0.0
+            return max(0.0, self._hold_until - time.monotonic())
+
+    def release_hold(self) -> dict[str, Any]:
+        with self.cond:
+            was_held = self._is_held_locked()
+            reason = self._hold_reason
+            self._hold_until = 0.0
+            self._hold_reason = ""
+            self.cond.notify_all()
+            if was_held:
+                print(f"[Qwen4MAX Supervisor] Released GPU hold ({reason or 'external'}).", flush=True)
+            return {"status": "released", "was_held": was_held, "reason": reason}
 
     @property
     def loaded(self) -> bool:
@@ -1421,6 +1459,8 @@ class SupervisorServer:
                 self._worker_ready = False
                 self._worker_port = 0
                 self._proc = None
+                self._hold_until = 0.0
+                self._hold_reason = ""
                 self.cond.notify_all()
             self._terminate_proc(proc)
 
@@ -1430,6 +1470,10 @@ class SupervisorServer:
         with self.lifecycle_lock:
             if self.loaded:
                 return self._worker_port
+            with self.cond:
+                if self._is_held_locked():
+                    rem = max(0.0, self._hold_until - time.monotonic())
+                    raise _GPUHeldError(f"GPU held by {self._hold_reason or 'external'} ({rem:.1f}s remaining)")
             if self._proc is not None:
                 self._terminate_proc(self._proc)
                 self._proc = None
@@ -1477,14 +1521,25 @@ class SupervisorServer:
                 self.cond.notify_all()
             return port
 
-    def unload_worker(self, wait: bool = True, timeout: float = 25.0) -> dict[str, Any]:
+    def unload_worker(
+        self,
+        wait: bool = True,
+        timeout: float = 25.0,
+        hold_s: float = 0.0,
+        reason: str = "",
+    ) -> dict[str, Any]:
         with self.lifecycle_lock:
             with self.cond:
                 if self._proc is None or self._proc.poll() is not None:
                     self._proc = None
                     self._worker_port = 0
                     self._worker_ready = False
-                    return {"status": "unloaded", "already_unloaded": True}
+                    if hold_s > 0.0:
+                        self._hold_until = max(self._hold_until, time.monotonic() + min(float(hold_s), 1800.0))
+                        self._hold_reason = reason or self._hold_reason or "external"
+                    held = self._is_held_locked()
+                    rem = max(0.0, self._hold_until - time.monotonic()) if held else 0.0
+                    return {"status": "unloaded", "already_unloaded": True, "held": held, "hold_remaining_s": round(rem, 1)}
                 if not wait and self._in_flight > 0:
                     raise RuntimeError("Active request in flight")
                 self._unloading = True
@@ -1504,20 +1559,37 @@ class SupervisorServer:
                 self._worker_port = 0
                 self._worker_ready = False
                 self._unloading = False
+                if hold_s > 0.0:
+                    self._hold_until = max(self._hold_until, time.monotonic() + min(float(hold_s), 1800.0))
+                    self._hold_reason = reason or self._hold_reason or "external"
+                held = self._is_held_locked()
+                rem = max(0.0, self._hold_until - time.monotonic()) if held else 0.0
                 self.cond.notify_all()
-            print(f"[Qwen4MAX Supervisor] Terminated GPU worker for '{self.model_id}'.", flush=True)
-            return {"status": "unloaded", "already_unloaded": False}
+            print(f"[Qwen4MAX Supervisor] Terminated GPU worker for '{self.model_id}' (held={held}).", flush=True)
+            return {"status": "unloaded", "already_unloaded": False, "held": held, "hold_remaining_s": round(rem, 1)}
 
-    def begin_request(self, timeout: float = 600.0) -> int:
+    def begin_request(self, timeout: float = 600.0, cancel_check: Callable[[], bool] | None = None) -> int:
         deadline = time.monotonic() + timeout
         while True:
-            port = self.ensure_worker()
             with self.cond:
-                if self._unloading:
+                while self._is_held_locked() or self._unloading:
+                    if cancel_check is not None and cancel_check():
+                        raise _RequestCancelled()
                     rem = deadline - time.monotonic()
                     if rem <= 0:
-                        raise TimeoutError("Server unloading timed out")
-                    self.cond.wait(timeout=min(0.5, rem))
+                        raise TimeoutError("Server GPU hold or unload timed out")
+                    wait_s = min(0.25, rem)
+                    if self._hold_until > 0.0:
+                        wait_s = min(wait_s, max(0.01, self._hold_until - time.monotonic()))
+                    self.cond.wait(timeout=wait_s)
+            if cancel_check is not None and cancel_check():
+                raise _RequestCancelled()
+            try:
+                port = self.ensure_worker()
+            except _GPUHeldError:
+                continue
+            with self.cond:
+                if self._is_held_locked() or self._unloading:
                     continue
                 if self._proc is None or self._proc.poll() is not None or not self._worker_ready:
                     self._worker_ready = False
@@ -1636,6 +1708,8 @@ def make_supervisor_handler(sup: SupervisorServer):
                         "model": sup.model_id,
                         "num_slots": sup.num_slots,
                         "max_seq": sup.max_seq,
+                        "held": sup.is_held,
+                        "hold_remaining_s": round(sup.hold_remaining_s, 1),
                     })
                     return
                 try:
@@ -1667,8 +1741,15 @@ def make_supervisor_handler(sup: SupervisorServer):
             if path == "/models/unload":
                 body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
                 wait_flag = str(qs.get("wait", [body.get("wait", "1")])[0]).lower() not in ("0", "false", "no")
+                hold_s_raw = qs.get("hold_s", [body.get("hold_s")])[0]
+                if hold_s_raw is not None:
+                    hold_s = max(0.0, float(hold_s_raw))
+                else:
+                    hold_raw = qs.get("hold", [body.get("hold")])[0]
+                    hold_s = 600.0 if (hold_raw is not None and str(hold_raw).lower() in ("1", "true", "yes")) else 0.0
+                reason = str(qs.get("reason", [body.get("reason", "")])[0] or "")
                 try:
-                    res = sup.unload_worker(wait=wait_flag)
+                    res = sup.unload_worker(wait=wait_flag, hold_s=hold_s, reason=reason)
                     self._send_json(200, {"model": sup.model_id, **res})
                 except RuntimeError as exc:
                     self._send_json(409, {"error": str(exc)})
@@ -1676,8 +1757,17 @@ def make_supervisor_handler(sup: SupervisorServer):
                     self._send_json(504, {"error": str(exc)})
                 return
 
+            if path == "/models/release":
+                res = sup.release_hold()
+                self._send_json(200, {"model": sup.model_id, **res})
+                return
+
             if path == "/models/load":
-                port = sup.ensure_worker()
+                try:
+                    port = sup.ensure_worker()
+                except _GPUHeldError as exc:
+                    self._send_json(409, {"error": str(exc)})
+                    return
                 port_guard = sup.begin_if_loaded()
                 if port_guard is not None:
                     try:
@@ -1694,7 +1784,9 @@ def make_supervisor_handler(sup: SupervisorServer):
 
             if path in ("/v1/chat/completions", "/v1/completions", "/v1/cache/save", "/v1/cache/load"):
                 try:
-                    port = sup.begin_request()
+                    port = sup.begin_request(cancel_check=lambda: _is_socket_disconnected(self.connection))
+                except _RequestCancelled:
+                    return
                 except Exception as exc:
                     self._send_json(503, {"error": f"Failed to start worker: {exc}"})
                     return

@@ -40,6 +40,35 @@ DEFAULT_MODEL_ID = "qwen4-35b-a3b-abliterated"
 DEFAULT_MEF_DIR = str(Path.home() / ".cache" / "modular-lab" / "mefs")
 DEFAULT_CACHE_DIR = str(Path.home() / ".cache" / "modular-lab" / "snapshots")
 
+DEFAULT_TEMPERATURE = 0.6
+DEFAULT_TOP_P = 0.95
+DEFAULT_TOP_K = 20
+DEFAULT_MIN_P = 0.05
+DEFAULT_REPEAT_PENALTY = 1.0
+DEFAULT_PRESENCE_PENALTY = 0.5
+
+
+def parse_sampling_params(body: dict[str, Any]) -> dict[str, Any]:
+    """Resolve OpenAI/llama.cpp sampling fields with Qwen4 anti-loop defaults when omitted or None."""
+    def _f(key: str, default: float) -> float:
+        val = body.get(key)
+        return default if val is None else float(val)
+
+    def _i(key: str, default: int) -> int:
+        val = body.get(key)
+        return default if val is None else int(val)
+
+    raw_seed = body.get("seed")
+    return {
+        "temperature": _f("temperature", DEFAULT_TEMPERATURE),
+        "top_p": _f("top_p", DEFAULT_TOP_P),
+        "top_k": _i("top_k", DEFAULT_TOP_K),
+        "min_p": _f("min_p", DEFAULT_MIN_P),
+        "repeat_penalty": _f("repeat_penalty", DEFAULT_REPEAT_PENALTY),
+        "presence_penalty": _f("presence_penalty", DEFAULT_PRESENCE_PENALTY),
+        "seed": int(raw_seed) if raw_seed is not None else None,
+    }
+
 _FN_RE = re.compile(r"<function=([^>\n]+)>\s*(.*?)\s*</function>", re.DOTALL)
 _PARAM_RE = re.compile(r"<parameter=([^>\n]+)>(.*?)</parameter>", re.DOTALL)
 
@@ -846,14 +875,14 @@ def make_handler(engine: Qwen4EngineServer):
                 return
 
             max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
-            temperature = float(body.get("temperature", 0.0))
-            top_p = float(body.get("top_p", 0.95))
-            top_k = int(body.get("top_k", 0) or 0)
-            min_p = float(body.get("min_p", 0.0) or 0.0)
-            repeat_penalty = float(body.get("repeat_penalty", 1.0) or 1.0)
-            presence_penalty = float(body.get("presence_penalty", 0.0) or 0.0)
-            raw_seed = body.get("seed")
-            seed = int(raw_seed) if raw_seed is not None else None
+            sp = parse_sampling_params(body)
+            temperature = sp["temperature"]
+            top_p = sp["top_p"]
+            top_k = sp["top_k"]
+            min_p = sp["min_p"]
+            repeat_penalty = sp["repeat_penalty"]
+            presence_penalty = sp["presence_penalty"]
+            seed = sp["seed"]
             stream = bool(body.get("stream", False))
             stream_opts = body.get("stream_options") or {}
             include_usage = bool(stream_opts.get("include_usage", False))

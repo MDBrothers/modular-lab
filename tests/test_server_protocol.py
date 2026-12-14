@@ -8,7 +8,7 @@ import numpy as np
 
 from modular_lab.models.qwen4.decoder import Qwen4MAXDecoder, _compute_mef_fingerprint
 from modular_lab.models.qwen4.gguf_tokenizer import Qwen4GGUFTokenizer, resolve_reasoning_effort
-from modular_lab.models.qwen4.server import ChatStreamParser, parse_tool_call_block
+from modular_lab.models.qwen4.server import ChatStreamParser, parse_sampling_params, parse_tool_call_block
 
 
 class _DummyField:
@@ -261,6 +261,40 @@ class TestServerProtocol(unittest.TestCase):
         for sp in ("<|im_start|>", "<tool_call>", "</tool_call>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>", "<|im_end|>"):
             self.assertIn(tok.vocab[sp], chat_ids)
         self.assertEqual(tok.decode(chat_ids, skip_special_tokens=False), chat)
+
+    def test_parse_sampling_params_defaults_and_explicit_zero(self):
+        d = parse_sampling_params({})
+        self.assertEqual(d, {
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.05,
+            "repeat_penalty": 1.0,
+            "presence_penalty": 0.5,
+            "seed": None,
+        })
+
+        d_none = parse_sampling_params({"temperature": None, "top_k": None, "presence_penalty": None})
+        self.assertEqual(d_none, d)
+
+        d_zero = parse_sampling_params({
+            "temperature": 0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "min_p": 0.0,
+            "repeat_penalty": 1.0,
+            "presence_penalty": 0.0,
+            "seed": 7,
+        })
+        self.assertEqual(d_zero, {
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "min_p": 0.0,
+            "repeat_penalty": 1.0,
+            "presence_penalty": 0.0,
+            "seed": 7,
+        })
 
 
 if __name__ == "__main__":

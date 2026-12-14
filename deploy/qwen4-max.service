@@ -1,0 +1,33 @@
+[Unit]
+Description=Qwen4-35B-A3B Modular MAX + Mojo OpenAI Server (512K context, 4 slots, IMRoPE vision)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=user1
+Group=user1
+WorkingDirectory=/home/user1/modular-lab
+Environment=HOME=/home/user1
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/home/user1/modular-lab/src:/home/user1/src/llama.cpp/gguf-py
+ExecStart=/home/user1/modular-lab/.venv/bin/python -m modular_lab.models.qwen4.server \
+  --host 10.42.0.2 \
+  --port 8080 \
+  --model-id qwen4-35b-a3b-abliterated \
+  --mmproj /home/user1/models/llm/qwen4-35b-a3b-abliterated/mmproj-BF16.gguf \
+  --num-slots 4 \
+  --max-seq 524288 \
+  --initial-kv-cap 4096 \
+  --mef-cache-dir /home/user1/.cache/modular-lab/mefs \
+  --cache-dir /home/user1/.cache/modular-lab/snapshots \
+  --shards \
+    /home/user1/models/llm/qwen4-35b-a3b-abliterated/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf \
+    /home/user1/models/llm/qwen4-35b-a3b-abliterated/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00002-of-00002.gguf
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=600
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

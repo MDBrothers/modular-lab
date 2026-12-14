@@ -4,31 +4,44 @@ Endpoints:
   - GET  /health
   - GET  /v1/models
   - POST /v1/completions        (supports stream=false & SSE stream=true)
-  - POST /v1/chat/completions   (supports Qwen4 ChatML, enable_thinking, stream=false & SSE stream=true)
-
-Usage:
-  qwen4-serve --shards /path/to/Qwen4-35B-A3B-00001-of-00002.gguf /path/to/Qwen4-35B-A3B-00002-of-00002.gguf \
-      --host 127.0.0.1 --port 8090 --max-seq 524288
-
-  # Or set QWEN4_GGUF_SHARDS="shard1.gguf:shard2.gguf"
+  - POST /v1/chat/completions   (supports Qwen4 ChatML, tools/tool_calls, reasoning_content, sampling, SSE)
 """
 from __future__ import annotations
 
 import argparse
+import atexit
+import base64
+import gc
+import http.client
+import io
 import json
 import os
+import re
+import signal
+import socket
+import subprocess
+import sys
 import threading
 import time
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Iterator
+from pathlib import Path
+from typing import Any, Callable, Iterator
+from urllib.parse import parse_qs, urlparse
 
 import numpy as np
+from PIL import Image
 
-from .decoder import Qwen4MAXDecoder
-from .gguf_tokenizer import Qwen4GGUFTokenizer
+from .decoder import Qwen4MAXDecoder, select_slot_candidate
+from .gguf_tokenizer import Qwen4GGUFTokenizer, order_chat_messages, resolve_reasoning_effort
 
-MODEL_ID = "qwen4-35b-a3b-max-mojo"
+DEFAULT_MODEL_ID = "qwen4-35b-a3b-abliterated"
+DEFAULT_MEF_DIR = str(Path.home() / ".cache" / "modular-lab" / "mefs")
+DEFAULT_CACHE_DIR = str(Path.home() / ".cache" / "modular-lab" / "snapshots")
+
+_FN_RE = re.compile(r"<function=([^>\n]+)>\s*(.*?)\s*</function>", re.DOTALL)
+_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>(.*?)</parameter>", re.DOTALL)
 
 
 def _default_shards_from_env() -> list[str]:
@@ -36,77 +49,490 @@ def _default_shards_from_env() -> list[str]:
     return [s for s in raw.split(":") if s] if raw else []
 
 
-def _sample_token(logits: np.ndarray, temperature: float, top_p: float) -> int:
-    if temperature <= 1e-5:
-        return int(np.argmax(logits))
-    scaled = logits.astype(np.float64) / temperature
-    scaled -= np.max(scaled)
-    probs = np.exp(scaled)
-    probs /= np.sum(probs)
-    if 0.0 < top_p < 1.0:
-        order = np.argsort(probs)[::-1]
-        cdf = np.cumsum(probs[order])
-        cutoff = int(np.searchsorted(cdf, top_p)) + 1
-        keep = order[:cutoff]
-        p_keep = probs[keep]
-        p_keep /= np.sum(p_keep)
-        return int(np.random.choice(keep, p=p_keep))
-    return int(np.random.choice(len(probs), p=probs))
+def resolve_mmproj_path(shards: list[str], mmproj: str | None = None, no_vision: bool = False) -> str | None:
+    if no_vision:
+        return None
+    if mmproj:
+        return str(Path(mmproj))
+    if shards:
+        cand = Path(shards[0]).parent / "mmproj-BF16.gguf"
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+_SAFE_SNAPSHOT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def resolve_snapshot_path(cache_dir: str | Path | None, filename: str) -> Path:
+    """Validate snapshot filename strictly inside `cache_dir` (prevents path traversal)."""
+    if not cache_dir or not str(cache_dir).strip():
+        raise ValueError("Snapshot cache_dir is disabled")
+    if not isinstance(filename, str) or not filename.strip():
+        raise ValueError("Missing snapshot filename")
+    name = filename.strip()
+    if "/" in name or "\\" in name or ".." in name or Path(name).name != name:
+        raise ValueError(f"Invalid snapshot filename: {filename!r}")
+    if not _SAFE_SNAPSHOT_RE.fullmatch(name):
+        raise ValueError(f"Invalid snapshot filename characters: {filename!r}")
+    if not name.endswith(".npz"):
+        name += ".npz"
+    root = Path(cache_dir).expanduser().resolve()
+    target = (root / name).resolve()
+    if target.parent != root:
+        raise ValueError(f"Snapshot path escaped cache_dir: {filename!r}")
+    return target
+
+
+def _decode_image_part(part: dict[str, Any]) -> Image.Image:
+    url = ""
+    img_url = part.get("image_url")
+    if isinstance(img_url, dict):
+        url = str(img_url.get("url") or "")
+    elif isinstance(img_url, str):
+        url = img_url
+    elif isinstance(part.get("url"), str):
+        url = str(part["url"])
+    elif isinstance(part.get("data"), str):
+        raw = base64.b64decode(part["data"])
+        return Image.open(io.BytesIO(raw)).convert("RGB")
+
+    if not url:
+        raise ValueError("Empty image reference in content part")
+    if url.startswith("data:"):
+        header, _, b64 = url.partition(",")
+        if ";base64" not in header:
+            raise ValueError(f"Unsupported non-base64 data URI: {header[:40]}")
+        raw = base64.b64decode(b64)
+        return Image.open(io.BytesIO(raw)).convert("RGB")
+    if url.startswith("file://"):
+        p = Path(url[len("file://") :])
+        return Image.open(p).convert("RGB")
+    if url.startswith(("http://", "https://")):
+        req = urllib.request.Request(url, headers={"User-Agent": "modular-lab-qwen4/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read(32 * 1024 * 1024)
+        return Image.open(io.BytesIO(raw)).convert("RGB")
+    return Image.open(Path(url)).convert("RGB")
+
+
+def extract_ordered_images(messages: list[dict[str, Any]]) -> list[Image.Image]:
+    """Extract and decode image inputs across ordered ChatML messages (user + tool + etc.)."""
+    imgs: list[Image.Image] = []
+    for msg in order_chat_messages(messages):
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if isinstance(item, dict) and item.get("type") in ("image", "image_url"):
+                imgs.append(_decode_image_part(item))
+    return imgs
+
+
+def expand_vision_placeholders(prompt_str: str, image_grids: list[tuple[int, int, int]]) -> str:
+    """Replace each single `<|vision_start|><|image_pad|><|vision_end|>` placeholder with `ph * pw` pads."""
+    marker = "<|vision_start|><|image_pad|><|vision_end|>"
+    pieces = prompt_str.split(marker)
+    if len(pieces) - 1 != len(image_grids):
+        raise ValueError(f"Expected {len(image_grids)} vision markers, found {len(pieces) - 1}")
+    out: list[str] = [pieces[0]]
+    for idx, (_pt, ph, pw) in enumerate(image_grids):
+        n_vis = ph * pw
+        out.append("<|vision_start|>" + ("<|image_pad|>" * n_vis) + "<|vision_end|>")
+        out.append(pieces[idx + 1])
+    return "".join(out)
+
+
+def _pending_prefix_len(buf: str, tag: str) -> int:
+    """Return length of longest suffix of `buf` that matches a non-empty strict prefix of `tag`."""
+    max_k = min(len(buf), len(tag) - 1)
+    for k in range(max_k, 0, -1):
+        if buf.endswith(tag[:k]):
+            return k
+    return 0
+
+
+def _coerce_param_value(raw_val: str, schema_type: str | None = None) -> Any:
+    val = raw_val
+    if val.startswith("\n"):
+        val = val[1:]
+    if val.endswith("\n"):
+        val = val[:-1]
+
+    if schema_type == "string":
+        return val
+    stripped = val.strip()
+    if schema_type in ("integer", "number", "boolean", "array", "object"):
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            return val
+    # Auto-detect structured JSON scalars/containers without altering unquoted file paths
+    if stripped in ("true", "false", "null") or (
+        stripped and (stripped[0] in "{[" or (stripped[0].isdigit() or stripped[0] == "-"))
+    ):
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            return val
+    return val
+
+
+def parse_tool_call_block(block: str, tools: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Parse inner contents of a <tool_call>...</tool_call> block into OpenAI tool_call dicts."""
+    param_types_by_fn: dict[str, dict[str, str]] = {}
+    for t in tools or []:
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        fname = fn.get("name")
+        props = (fn.get("parameters") or {}).get("properties") or {}
+        if fname and isinstance(props, dict):
+            param_types_by_fn[str(fname)] = {str(k): str(v.get("type", "")) for k, v in props.items() if isinstance(v, dict)}
+
+    calls: list[dict[str, Any]] = []
+    fn_matches = list(_FN_RE.finditer(block))
+    if fn_matches:
+        for fm in fn_matches:
+            fname = fm.group(1).strip()
+            body = fm.group(2)
+            schema_types = param_types_by_fn.get(fname, {})
+            args_dict: dict[str, Any] = {}
+            for pm in _PARAM_RE.finditer(body):
+                pname = pm.group(1).strip()
+                pval = _coerce_param_value(pm.group(2), schema_types.get(pname))
+                args_dict[pname] = pval
+            calls.append({
+                "id": f"call_{uuid.uuid4().hex[:8]}",
+                "type": "function",
+                "function": {"name": fname, "arguments": json.dumps(args_dict, ensure_ascii=False)},
+            })
+        return calls
+
+    # Fallback: JSON payload inside <tool_call>{...}</tool_call>
+    stripped = block.strip()
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict) and "name" in obj:
+                raw_args = obj.get("arguments", {})
+                args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
+                calls.append({
+                    "id": f"call_{uuid.uuid4().hex[:8]}",
+                    "type": "function",
+                    "function": {"name": str(obj["name"]), "arguments": args_str},
+                })
+        except json.JSONDecodeError:
+            pass
+    return calls
+
+
+class ChatStreamParser:
+    """Incremental parser splitting Qwen4 <think>...</think> and <tool_call>...</tool_call> safely."""
+
+    def __init__(self, start_in_think: bool = True, tools: list[dict[str, Any]] | None = None):
+        self.in_think = start_in_think
+        self.in_tool = False
+        self.tools = tools or []
+        self.buf = ""
+        self.tool_buf = ""
+        self.skip_one_nl = False
+        self.tool_calls_emitted: list[dict[str, Any]] = []
+
+    def feed(self, chunk: str) -> list[dict[str, Any]]:
+        """Consume newly decoded raw text and emit ordered events for delta fields."""
+        self.buf += chunk
+        events: list[dict[str, Any]] = []
+
+        while self.buf:
+            if self.skip_one_nl:
+                self.skip_one_nl = False
+                if self.buf.startswith("\n"):
+                    self.buf = self.buf[1:]
+                    if not self.buf:
+                        break
+
+            if self.in_think:
+                end_idx = self.buf.find("</think>")
+                if end_idx >= 0:
+                    r_text = self.buf[:end_idx]
+                    if r_text:
+                        events.append({"reasoning_content": r_text})
+                    self.buf = self.buf[end_idx + len("</think>") :]
+                    self.in_think = False
+                    self.skip_one_nl = True
+                    continue
+                hold = _pending_prefix_len(self.buf, "</think>")
+                emit_n = len(self.buf) - hold
+                if emit_n > 0:
+                    events.append({"reasoning_content": self.buf[:emit_n]})
+                    self.buf = self.buf[emit_n:]
+                break
+
+            if self.in_tool:
+                self.tool_buf += self.buf
+                self.buf = ""
+                end_idx = self.tool_buf.find("</tool_call>")
+                if end_idx >= 0:
+                    block = self.tool_buf[:end_idx]
+                    rest = self.tool_buf[end_idx + len("</tool_call>") :]
+                    self.tool_buf = ""
+                    self.in_tool = False
+                    parsed = parse_tool_call_block(block, self.tools)
+                    if parsed:
+                        delta_calls = []
+                        for tc in parsed:
+                            idx = len(self.tool_calls_emitted)
+                            self.tool_calls_emitted.append(tc)
+                            delta_calls.append({"index": idx, **tc})
+                        events.append({"tool_calls": delta_calls})
+                    else:
+                        events.append({"content": f"<tool_call>{block}</tool_call>"})
+                    self.buf = rest
+                    self.skip_one_nl = True
+                    continue
+                break
+
+            # Normal content mode: watch for <tool_call> (and rare <think>)
+            tc_idx = self.buf.find("<tool_call>")
+            th_idx = self.buf.find("<think>")
+            candidates = [(i, tag) for i, tag in ((tc_idx, "<tool_call>"), (th_idx, "<think>")) if i >= 0]
+            if candidates:
+                idx, tag = min(candidates, key=lambda x: x[0])
+                if idx > 0:
+                    events.append({"content": self.buf[:idx]})
+                self.buf = self.buf[idx + len(tag) :]
+                if tag == "<tool_call>":
+                    self.in_tool = True
+                    self.tool_buf = ""
+                else:
+                    self.in_think = True
+                continue
+
+            hold = max(_pending_prefix_len(self.buf, "<tool_call>"), _pending_prefix_len(self.buf, "<think>"))
+            emit_n = len(self.buf) - hold
+            if emit_n > 0:
+                events.append({"content": self.buf[:emit_n]})
+                self.buf = self.buf[emit_n:]
+            break
+
+        return events
+
+    def flush(self) -> list[dict[str, Any]]:
+        events: list[dict[str, Any]] = []
+        if self.in_tool:
+            raw = "<tool_call>" + self.tool_buf + self.buf
+            self.tool_buf = ""
+            self.buf = ""
+            self.in_tool = False
+            if raw:
+                events.append({"content": raw})
+        elif self.buf:
+            key = "reasoning_content" if self.in_think else "content"
+            events.append({key: self.buf})
+            self.buf = ""
+        return events
 
 
 class Qwen4EngineServer:
     def __init__(
         self,
         shards: list[str],
+        model_id: str = DEFAULT_MODEL_ID,
         max_seq: int = 524_288,
         initial_kv_cap: int = 4096,
         enable_mtp: bool = True,
         enable_prefix_cache: bool = True,
+        mef_cache_dir: str | None = DEFAULT_MEF_DIR,
+        mmproj_path: str | None = None,
+        num_slots: int = 4,
+        cache_dir: str | None = DEFAULT_CACHE_DIR,
     ):
-        self.dec = Qwen4MAXDecoder(
-            shards,
-            max_seq=max_seq,
-            warm_ple=True,
-            enable_mtp=enable_mtp,
-            initial_kv_cap=initial_kv_cap,
-        )
-        self.tok = Qwen4GGUFTokenizer(self.dec.loader)
+        self.shards = list(shards)
+        self.model_id = model_id
+        self.max_seq = max_seq
+        self.initial_kv_cap = initial_kv_cap
+        self.enable_mtp = enable_mtp
         self.enable_prefix_cache = enable_prefix_cache
+        self.mef_cache_dir = mef_cache_dir
+        self.mmproj_path = mmproj_path
+        self.num_slots = max(1, int(num_slots))
+        self.cache_dir = cache_dir if cache_dir and str(cache_dir).strip() else None
+
         self.lock = threading.Lock()
+        self.slot_cond = threading.Condition()
+        self.lifecycle_lock = threading.Lock()
+        self._unloading = False
         self.last_stats: dict[str, Any] = {}
+
+        self.dec: Qwen4MAXDecoder | None = self._create_decoder()
+        self.tok = Qwen4GGUFTokenizer(self.dec.loader)
+
+    def _create_decoder(self) -> Qwen4MAXDecoder:
+        return Qwen4MAXDecoder(
+            self.shards,
+            max_seq=self.max_seq,
+            warm_ple=True,
+            warm_ple_async=True,
+            enable_mtp=self.enable_mtp,
+            initial_kv_cap=self.initial_kv_cap,
+            mef_cache_dir=self.mef_cache_dir,
+            mmproj_path=self.mmproj_path,
+            num_slots=self.num_slots,
+        )
+
+    @property
+    def loaded(self) -> bool:
+        return self.dec is not None
+
+    def ensure_loaded(self) -> Qwen4MAXDecoder:
+        dec = self.dec
+        if dec is not None:
+            return dec
+        with self.lifecycle_lock:
+            if self.dec is None:
+                print(f"[Qwen4MAX Server] Reloading model '{self.model_id}' (warm MEF={self.mef_cache_dir})...", flush=True)
+                new_dec = self._create_decoder()
+                with self.slot_cond:
+                    self.dec = new_dec
+                    self._unloading = False
+                    self.slot_cond.notify_all()
+            assert self.dec is not None
+            return self.dec
+
+    def unload_model(self, wait: bool = True, timeout: float = 120.0) -> dict[str, Any]:
+        with self.lifecycle_lock:
+            with self.slot_cond:
+                if self.dec is None:
+                    return {"status": "unloaded", "already_unloaded": True}
+                if not wait and any(s.in_use for s in self.dec.slots):
+                    raise RuntimeError("Active inference slot in use")
+                self._unloading = True
+                deadline = time.monotonic() + timeout
+                while self.dec is not None and any(s.in_use for s in self.dec.slots):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        self._unloading = False
+                        self.slot_cond.notify_all()
+                        raise TimeoutError("Timed out waiting for active slots before unload")
+                    self.slot_cond.wait(timeout=min(1.0, rem))
+                dec = self.dec
+
+            if dec is not None:
+                with self.lock:
+                    dec.unload()
+            with self.slot_cond:
+                self.dec = None
+                self._unloading = False
+                self.slot_cond.notify_all()
+            gc.collect()
+            print(f"[Qwen4MAX Server] Unloaded '{self.model_id}' and released GPU buffers.", flush=True)
+            return {"status": "unloaded", "already_unloaded": False}
+
+    def _acquire_slot_blocking(self, prompt_ids: list[int], has_images: bool, timeout: float = 300.0) -> tuple[Qwen4MAXDecoder, int, int]:
+        deadline = time.monotonic() + timeout
+        while True:
+            dec = self.ensure_loaded()
+            with self.slot_cond:
+                while self.dec is dec and (self._unloading or all(s.in_use for s in dec.slots)):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("All inference slots busy")
+                    self.slot_cond.wait(timeout=min(1.0, rem))
+                if self.dec is not dec or self._unloading:
+                    continue
+                slot_id, matched_len = select_slot_candidate(dec.slots, prompt_ids=prompt_ids, has_images=has_images)
+                s = dec.slots[slot_id]
+                s.in_use = True
+                s.last_used = time.monotonic()
+                return dec, slot_id, matched_len
 
     def stream_tokens(
         self,
         prompt_ids: list[int],
-        max_tokens: int = 256,
+        max_tokens: int = 4096,
         temperature: float = 0.0,
         top_p: float = 0.95,
+        top_k: int = 0,
+        min_p: float = 0.0,
+        repeat_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
+        seed: int | None = None,
         stop_strings: list[str] | None = None,
+        images: list[Image.Image] | None = None,
+        formatted_prompt: str | None = None,
     ) -> Iterator[tuple[list[int], dict[str, Any] | None]]:
-        """Yields batches of newly committed token IDs (1..3 per MTP cycle) and final stats."""
-        # Layer-40 MTP now supports BOTH exact greedy (temp=0) AND exact rejection sampling (temp>0)!
-        use_mtp = self.dec.enable_mtp and max_tokens >= 2
+        """Yields batches of newly committed token IDs with cooperative per-chunk/cycle locking across slots."""
         eos_ids = self.tok.eos_ids
         stop_strings = stop_strings or []
-        rng = np.random.default_rng()
+        rng = np.random.default_rng(seed)
+        has_images = bool(images)
 
-        with self.lock:
-            t_pre0 = time.perf_counter()
-            if self.enable_prefix_cache:
-                logits0, cache_info = self.dec.prefill_cached(prompt_ids, sync_mtp=use_mtp)
-            else:
-                self.dec.reset_state(shrink_kv=False)
-                logits0 = self.dec.prefill(prompt_ids, sync_mtp=use_mtp)
-                cache_info = {
-                    "hit_type": "disabled",
-                    "cached_tokens": 0,
-                    "prefilled_tokens": len(prompt_ids),
-                    "total_prompt_tokens": len(prompt_ids),
-                }
-            self.dec.dev.synchronize()
-            t_pre = time.perf_counter() - t_pre0
+        dec, slot_id, matched_len = self._acquire_slot_blocking(prompt_ids, has_images=has_images)
+        use_mtp = dec.enable_mtp and max_tokens >= 2
 
-            first_tok = _sample_token(logits0, temperature, top_p)
+        def _yield_gpu() -> None:
+            self.lock.release()
+            try:
+                time.sleep(0.0005)
+            finally:
+                self.lock.acquire()
+            dec.bind_slot(slot_id)
+
+        try:
+            with self.lock:
+                dec.bind_slot(slot_id)
+                if matched_len == 0 and dec.kv_cap > 65536:
+                    dec.reset_state(shrink_kv=True)
+                dec.slots[slot_id].has_images = has_images
+
+                t_pre0 = time.perf_counter()
+                if images:
+                    assert dec.vision is not None and formatted_prompt is not None
+                    embs: list[np.ndarray] = []
+                    grids: list[tuple[int, int, int]] = []
+                    for img in images:
+                        emb, g_thw = dec.vision.encode_image(img)
+                        embs.append(emb)
+                        grids.append(g_thw)
+                    expanded_prompt = expand_vision_placeholders(formatted_prompt, grids)
+                    prompt_ids = self.tok.encode(expanded_prompt)
+                    logits0 = dec.prefill_multimodal(
+                        prompt_ids, embs, grids, sync_mtp=use_mtp, yield_hook=_yield_gpu
+                    )
+                    assert logits0 is not None
+                    cache_info = {
+                        "hit_type": "multimodal",
+                        "cached_tokens": 0,
+                        "prefilled_tokens": len(prompt_ids),
+                        "total_prompt_tokens": len(prompt_ids),
+                    }
+                elif self.enable_prefix_cache:
+                    logits0, cache_info = dec.prefill_cached(prompt_ids, sync_mtp=use_mtp, yield_hook=_yield_gpu)
+                else:
+                    dec.reset_state(shrink_kv=False)
+                    logits0 = dec.prefill(prompt_ids, sync_mtp=use_mtp, yield_hook=_yield_gpu)
+                    cache_info = {
+                        "hit_type": "disabled",
+                        "cached_tokens": 0,
+                        "prefilled_tokens": len(prompt_ids),
+                        "total_prompt_tokens": len(prompt_ids),
+                    }
+                dec.dev.synchronize()
+                t_pre = time.perf_counter() - t_pre0
+                slot_pos = dec.pos
+                slot_kv_cap = dec.kv_cap
+
+            recent = list(prompt_ids[-256:])
+            first_tok = dec.sample_logits(
+                logits0,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+                recent_tokens=recent,
+                repeat_penalty=repeat_penalty,
+                presence_penalty=presence_penalty,
+                rng=rng,
+            )
             generated: list[int] = []
             draft_total = 0
             draft_acc = 0
@@ -114,14 +540,16 @@ class Qwen4EngineServer:
 
             if first_tok not in eos_ids:
                 generated.append(first_tok)
+                recent.append(first_tok)
                 yield [first_tok], None
             else:
                 stats = {
+                    "slot": slot_id,
                     "prompt_n": len(prompt_ids),
                     "prompt_cached_n": cache_info["cached_tokens"],
                     "prompt_prefilled_n": cache_info["prefilled_tokens"],
                     "cache_hit_type": cache_info["hit_type"],
-                    "kv_cap": self.dec.kv_cap,
+                    "kv_cap": slot_kv_cap,
                     "prompt_ms": round(t_pre * 1e3, 2),
                     "prompt_per_second": round(cache_info["prefilled_tokens"] / max(1e-6, t_pre), 2),
                     "predicted_n": 0,
@@ -136,37 +564,87 @@ class Qwen4EngineServer:
 
             t_gen0 = time.perf_counter()
             cur_tok = first_tok
-            acc_text = self.tok.decode(generated, skip_special_tokens=True)
+            finish_reason = "length"
 
             if not use_mtp:
-                while len(generated) < max_tokens and self.dec.pos + 2 < self.dec.max_seq:
-                    logits = self.dec.step(cur_tok, return_logits=True, sync_mtp=False)
+                while len(generated) < max_tokens and slot_pos + 2 < dec.max_seq:
+                    with self.lock:
+                        dec.bind_slot(slot_id)
+                        logits = dec.step(cur_tok, return_logits=True, sync_mtp=False)
+                        slot_pos = dec.pos
+                        slot_kv_cap = dec.kv_cap
                     assert logits is not None
-                    nxt = _sample_token(logits, temperature, top_p)
+                    nxt = dec.sample_logits(
+                        logits,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        min_p=min_p,
+                        recent_tokens=recent,
+                        repeat_penalty=repeat_penalty,
+                        presence_penalty=presence_penalty,
+                        rng=rng,
+                    )
                     if nxt in eos_ids:
+                        finish_reason = "stop"
                         break
                     generated.append(nxt)
+                    recent.append(nxt)
                     cur_tok = nxt
                     yield [nxt], None
                     if stop_strings:
-                        acc_text = self.tok.decode(generated, skip_special_tokens=True)
+                        acc_text = self.tok.decode_raw(generated)
                         if any(s in acc_text for s in stop_strings):
+                            finish_reason = "stop"
                             break
+                    time.sleep(0)
+                else:
+                    if len(generated) < max_tokens:
+                        finish_reason = "stop"
             else:
-                while len(generated) < max_tokens and self.dec.pos + 4 < self.dec.max_seq:
+                while len(generated) < max_tokens and slot_pos + 4 < dec.max_seq:
                     rem = max_tokens - len(generated)
                     if rem <= 1:
-                        logits = self.dec.step(cur_tok, return_logits=True, sync_mtp=True)
+                        with self.lock:
+                            dec.bind_slot(slot_id)
+                            logits = dec.step(cur_tok, return_logits=True, sync_mtp=True)
+                            slot_pos = dec.pos
+                            slot_kv_cap = dec.kv_cap
                         assert logits is not None
-                        nxt = _sample_token(logits, temperature, top_p)
-                        if nxt not in eos_ids:
+                        nxt = dec.sample_logits(
+                            logits,
+                            temperature=temperature,
+                            top_p=top_p,
+                            top_k=top_k,
+                            min_p=min_p,
+                            recent_tokens=recent,
+                            repeat_penalty=repeat_penalty,
+                            presence_penalty=presence_penalty,
+                            rng=rng,
+                        )
+                        if nxt in eos_ids:
+                            finish_reason = "stop"
+                        else:
                             generated.append(nxt)
+                            recent.append(nxt)
                             yield [nxt], None
                         break
 
-                    emitted, n_acc = self.dec.mtp_step_cycle(
-                        cur_tok, temperature=temperature, top_p=top_p, rng=rng
-                    )
+                    with self.lock:
+                        dec.bind_slot(slot_id)
+                        emitted, n_acc = dec.mtp_step_cycle(
+                            cur_tok,
+                            temperature=temperature,
+                            top_p=top_p,
+                            rng=rng,
+                            top_k=top_k,
+                            min_p=min_p,
+                            recent_tokens=recent,
+                            repeat_penalty=repeat_penalty,
+                            presence_penalty=presence_penalty,
+                        )
+                        slot_pos = dec.pos
+                        slot_kv_cap = dec.kv_cap
                     draft_total += 2
                     draft_acc += n_acc
                     cycles += 1
@@ -174,30 +652,43 @@ class Qwen4EngineServer:
                     batch_out: list[int] = []
                     hit_stop = False
                     for t_id in emitted:
-                        if len(generated) >= max_tokens or t_id in eos_ids:
+                        if t_id in eos_ids:
                             hit_stop = True
+                            finish_reason = "stop"
+                            break
+                        if len(generated) >= max_tokens:
+                            hit_stop = True
+                            finish_reason = "length"
                             break
                         generated.append(t_id)
+                        recent.append(t_id)
                         batch_out.append(t_id)
                     if batch_out:
                         yield batch_out, None
                     if hit_stop:
                         break
                     if stop_strings:
-                        acc_text = self.tok.decode(generated, skip_special_tokens=True)
+                        acc_text = self.tok.decode_raw(generated)
                         if any(s in acc_text for s in stop_strings):
+                            finish_reason = "stop"
                             break
                     cur_tok = emitted[-1]
+                    time.sleep(0)
 
-            self.dec.dev.synchronize()
+            with self.lock:
+                dec.bind_slot(slot_id)
+                dec.dev.synchronize()
+                slot_kv_cap = dec.kv_cap
             t_gen = time.perf_counter() - t_gen0
             n_pred = max(0, len(generated) - 1)
             stats = {
+                "slot": slot_id,
+                "finish_reason": finish_reason,
                 "prompt_n": len(prompt_ids),
                 "prompt_cached_n": cache_info["cached_tokens"],
                 "prompt_prefilled_n": cache_info["prefilled_tokens"],
                 "cache_hit_type": cache_info["hit_type"],
-                "kv_cap": self.dec.kv_cap,
+                "kv_cap": slot_kv_cap,
                 "prompt_ms": round(t_pre * 1e3, 2),
                 "prompt_per_second": round(cache_info["prefilled_tokens"] / max(1e-6, t_pre), 2),
                 "predicted_n": len(generated),
@@ -209,6 +700,11 @@ class Qwen4EngineServer:
             }
             self.last_stats = stats
             yield [], stats
+        finally:
+            with self.slot_cond:
+                if self.dec is dec:
+                    dec.release_slot(slot_id)
+                self.slot_cond.notify_all()
 
 
 def make_handler(engine: Qwen4EngineServer):
@@ -225,51 +721,185 @@ def make_handler(engine: Qwen4EngineServer):
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
-            if self.path == "/health":
+            path = urlparse(self.path).path
+            if path == "/health":
+                dec = engine.dec
+                if dec is None:
+                    self._send_json(200, {
+                        "status": "ok",
+                        "loaded": False,
+                        "model": engine.model_id,
+                        "num_slots": engine.num_slots,
+                        "max_seq": engine.max_seq,
+                        "last_timings": engine.last_stats,
+                    })
+                    return
                 self._send_json(200, {
                     "status": "ok",
-                    "model": MODEL_ID,
-                    "mtp_enabled": engine.dec.enable_mtp,
-                    "max_seq": engine.dec.max_seq,
-                    "kv_cap": engine.dec.kv_cap,
+                    "loaded": True,
+                    "model": engine.model_id,
+                    "num_slots": dec.num_slots,
+                    "mtp_enabled": dec.enable_mtp,
+                    "vision_enabled": dec.has_vision,
+                    "max_seq": dec.max_seq,
+                    "kv_cap": dec.kv_cap,
+                    "mef_cache_hit": dec.mef_cache_hit,
+                    "graph_compile_s": round(dec.graph_compile_s, 2),
                     "prefix_cache": engine.enable_prefix_cache,
-                    "free_vram_gb": round(engine.dec.dev.stats["free_memory"] / 1e9, 2),
+                    "free_vram_gb": round(dec.dev.stats["free_memory"] / 1e9, 2),
                     "last_timings": engine.last_stats,
                 })
                 return
-            if self.path == "/v1/models":
+            if path in ("/v1/models", "/models"):
                 self._send_json(200, {
                     "object": "list",
                     "data": [{
-                        "id": MODEL_ID,
+                        "id": engine.model_id,
                         "object": "model",
                         "created": int(time.time()),
                         "owned_by": "modular-max-mojo",
+                        "status": {"value": "loaded" if engine.loaded else "unloaded"},
                     }],
                 })
                 return
-            self._send_json(404, {"error": f"Unknown path {self.path}"})
+            if path == "/slots":
+                dec = engine.dec
+                if dec is None:
+                    self._send_json(200, {"loaded": False, "num_slots": engine.num_slots, "slots": []})
+                    return
+                with engine.lock:
+                    slots = dec.slot_stats()
+                    free_gb = round(dec.dev.stats["free_memory"] / 1e9, 2)
+                self._send_json(200, {"loaded": True, "num_slots": dec.num_slots, "free_vram_gb": free_gb, "slots": slots})
+                return
+            self._send_json(404, {"error": f"Unknown path {path}"})
 
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
-            is_chat = self.path == "/v1/chat/completions"
-            if not is_chat and self.path != "/v1/completions":
-                self._send_json(404, {"error": f"Unknown path {self.path}"})
+        def _handle_cache_op(self, save: bool, body: dict[str, Any]) -> None:
+            slot_id = int(body.get("slot", 0))
+            filename = str(body.get("filename", ""))
+            try:
+                target = resolve_snapshot_path(engine.cache_dir, filename)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            if not save and not target.is_file():
+                self._send_json(404, {"error": f"Snapshot not found: {target.name}"})
                 return
 
-            max_tokens = int(body.get("max_tokens", 128))
+            dec = engine.ensure_loaded()
+            if not (0 <= slot_id < dec.num_slots):
+                self._send_json(400, {"error": f"Invalid slot={slot_id} (num_slots={dec.num_slots})"})
+                return
+            with engine.slot_cond:
+                if engine.dec is not dec or dec.slots[slot_id].in_use:
+                    self._send_json(409, {"error": f"Slot {slot_id} is currently in use"})
+                    return
+                dec.slots[slot_id].in_use = True
+            try:
+                with engine.lock:
+                    info = dec.save_snapshot_to_disk(target, slot_id=slot_id) if save else dec.load_snapshot_from_disk(target, slot_id=slot_id)
+                self._send_json(200, {"ok": True, "filename": target.name, **info})
+            finally:
+                with engine.slot_cond:
+                    if engine.dec is dec:
+                        dec.slots[slot_id].in_use = False
+                    engine.slot_cond.notify_all()
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+
+            if path == "/models/unload":
+                wait_flag = str(qs.get("wait", [body.get("wait", "1")])[0]).lower() not in ("0", "false", "no")
+                try:
+                    res = engine.unload_model(wait=wait_flag)
+                    self._send_json(200, {"model": engine.model_id, **res})
+                except RuntimeError as exc:
+                    self._send_json(409, {"error": str(exc)})
+                except TimeoutError as exc:
+                    self._send_json(504, {"error": str(exc)})
+                return
+
+            if path == "/models/load":
+                dec = engine.ensure_loaded()
+                self._send_json(200, {
+                    "status": "loaded",
+                    "model": engine.model_id,
+                    "mef_cache_hit": dec.mef_cache_hit,
+                    "free_vram_gb": round(dec.dev.stats["free_memory"] / 1e9, 2),
+                })
+                return
+
+            if path == "/v1/cache/save":
+                self._handle_cache_op(save=True, body=body)
+                return
+            if path == "/v1/cache/load":
+                self._handle_cache_op(save=False, body=body)
+                return
+
+            is_chat = path == "/v1/chat/completions"
+            if not is_chat and path != "/v1/completions":
+                self._send_json(404, {"error": f"Unknown path {path}"})
+                return
+
+            max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
             temperature = float(body.get("temperature", 0.0))
             top_p = float(body.get("top_p", 0.95))
+            top_k = int(body.get("top_k", 0) or 0)
+            min_p = float(body.get("min_p", 0.0) or 0.0)
+            repeat_penalty = float(body.get("repeat_penalty", 1.0) or 1.0)
+            presence_penalty = float(body.get("presence_penalty", 0.0) or 0.0)
+            raw_seed = body.get("seed")
+            seed = int(raw_seed) if raw_seed is not None else None
             stream = bool(body.get("stream", False))
+            stream_opts = body.get("stream_options") or {}
+            include_usage = bool(stream_opts.get("include_usage", False))
             stop = body.get("stop")
             stop_strings = [stop] if isinstance(stop, str) else (list(stop) if isinstance(stop, list) else [])
 
+            tools: list[dict[str, Any]] | None = body.get("tools") or None
+            tool_choice = body.get("tool_choice")
+            if tool_choice == "none":
+                tools = None
+            elif isinstance(tool_choice, dict) and tools:
+                fn_req = (tool_choice.get("function") or {}).get("name")
+                if fn_req:
+                    filtered = [
+                        t for t in tools
+                        if ((t.get("function") or {}).get("name") or t.get("name")) == fn_req
+                    ]
+                    if filtered:
+                        tools = filtered
+
+            effort = "off"
+            images: list[Image.Image] = []
             if is_chat:
                 messages = body.get("messages", [])
+                try:
+                    images = extract_ordered_images(messages)
+                except Exception as exc:
+                    self._send_json(400, {"error": f"Failed to decode image input: {exc}"})
+                    return
+                if images and not engine.ensure_loaded().has_vision:
+                    self._send_json(400, {"error": "Vision input provided, but server has no mmproj loaded"})
+                    return
                 chat_kw = body.get("chat_template_kwargs") or {}
-                enable_thinking = bool(body.get("enable_thinking", chat_kw.get("enable_thinking", False)))
-                prompt_str = engine.tok.format_chat(messages, enable_thinking=enable_thinking)
+                enable_thinking = body.get("enable_thinking", chat_kw.get("enable_thinking", None))
+                reasoning_effort = (
+                    body.get("reasoning_effort")
+                    or body.get("reasoningEffort")
+                    or chat_kw.get("reasoning_effort")
+                )
+                effort = resolve_reasoning_effort(enable_thinking=enable_thinking, reasoning_effort=reasoning_effort)
+                prompt_str = engine.tok.format_chat(
+                    messages,
+                    tools=tools,
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=reasoning_effort,
+                )
             else:
                 prompt_str = str(body.get("prompt", ""))
 
@@ -278,45 +908,85 @@ def make_handler(engine: Qwen4EngineServer):
                 self._send_json(400, {"error": "Empty prompt"})
                 return
 
-            req_id = f"cmpl-{uuid.uuid4().hex[:12]}"
+            req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}" if is_chat else f"cmpl-{uuid.uuid4().hex[:12]}"
             created = int(time.time())
+
+            gen_iter = engine.stream_tokens(
+                prompt_ids,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+                repeat_penalty=repeat_penalty,
+                presence_penalty=presence_penalty,
+                seed=seed,
+                stop_strings=stop_strings,
+                images=images or None,
+                formatted_prompt=prompt_str if images else None,
+            )
 
             if not stream:
                 all_ids: list[int] = []
                 final_stats: dict[str, Any] = {}
-                for chunk_ids, stats in engine.stream_tokens(prompt_ids, max_tokens, temperature, top_p, stop_strings):
-                    all_ids.extend(chunk_ids)
-                    if stats is not None:
-                        final_stats = stats
-                text = engine.tok.decode(all_ids, skip_special_tokens=True)
-                for s in stop_strings:
-                    if s in text:
-                        text = text.split(s, 1)[0]
+                try:
+                    for chunk_ids, stats in gen_iter:
+                        all_ids.extend(chunk_ids)
+                        if stats is not None:
+                            final_stats = stats
+                except TimeoutError as exc:
+                    self._send_json(503, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                    return
+                finally:
+                    gen_iter.close()
+
                 if is_chat:
+                    raw_text = engine.tok.decode_raw(all_ids)
+                    for s in stop_strings:
+                        if s in raw_text:
+                            raw_text = raw_text.split(s, 1)[0]
+                    parser = ChatStreamParser(start_in_think=(effort != "off"), tools=tools)
+                    evs = parser.feed(raw_text) + parser.flush()
+                    reasoning_parts = [e["reasoning_content"] for e in evs if "reasoning_content" in e]
+                    content_parts = [e["content"] for e in evs if "content" in e]
+                    msg: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+                    if reasoning_parts:
+                        msg["reasoning_content"] = "".join(reasoning_parts)
+                    if parser.tool_calls_emitted:
+                        msg["tool_calls"] = parser.tool_calls_emitted
+                        if not msg["content"]:
+                            msg["content"] = None
+                        finish_reason = "tool_calls"
+                    else:
+                        finish_reason = final_stats.get("finish_reason", "stop")
+                    n_prompt_tok = int(final_stats.get("prompt_n", len(prompt_ids)))
                     resp = {
                         "id": req_id,
                         "object": "chat.completion",
                         "created": created,
-                        "model": MODEL_ID,
-                        "choices": [{
-                            "index": 0,
-                            "message": {"role": "assistant", "content": text},
-                            "finish_reason": "stop",
-                        }],
+                        "model": engine.model_id,
+                        "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
                         "usage": {
-                            "prompt_tokens": len(prompt_ids),
+                            "prompt_tokens": n_prompt_tok,
                             "completion_tokens": len(all_ids),
-                            "total_tokens": len(prompt_ids) + len(all_ids),
+                            "total_tokens": n_prompt_tok + len(all_ids),
                         },
                         "timings": final_stats,
                     }
                 else:
+                    text = engine.tok.decode(all_ids, skip_special_tokens=True)
+                    for s in stop_strings:
+                        if s in text:
+                            text = text.split(s, 1)[0]
                     resp = {
                         "id": req_id,
                         "object": "text_completion",
                         "created": created,
-                        "model": MODEL_ID,
-                        "choices": [{"index": 0, "text": text, "finish_reason": "stop"}],
+                        "model": engine.model_id,
+                        "choices": [{"index": 0, "text": text, "finish_reason": final_stats.get("finish_reason", "stop")}],
                         "usage": {
                             "prompt_tokens": len(prompt_ids),
                             "completion_tokens": len(all_ids),
@@ -337,57 +1007,425 @@ def make_handler(engine: Qwen4EngineServer):
             all_ids = []
             prev_text = ""
             final_stats = {}
-            for chunk_ids, stats in engine.stream_tokens(prompt_ids, max_tokens, temperature, top_p, stop_strings):
-                if chunk_ids:
-                    all_ids.extend(chunk_ids)
-                    cur_text = engine.tok.decode(all_ids, skip_special_tokens=True)
-                    delta = cur_text[len(prev_text) :]
-                    prev_text = cur_text
-                    if delta:
-                        if is_chat:
-                            ev = {
-                                "id": req_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": MODEL_ID,
-                                "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
-                            }
-                        else:
-                            ev = {
-                                "id": req_id,
-                                "object": "text_completion",
-                                "created": created,
-                                "model": MODEL_ID,
-                                "choices": [{"index": 0, "text": delta, "finish_reason": None}],
-                            }
-                        self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
-                        self.wfile.flush()
-                if stats is not None:
-                    final_stats = stats
+            parser = ChatStreamParser(start_in_think=(effort != "off"), tools=tools) if is_chat else None
+            sent_role = False
 
-            done_ev = {
+            def _write_sse(payload: dict[str, Any]) -> None:
+                self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+            def _emit_chat_events(evs: list[dict[str, Any]]) -> None:
+                nonlocal sent_role
+                for ev in evs:
+                    delta_obj = dict(ev)
+                    if not sent_role:
+                        delta_obj["role"] = "assistant"
+                        sent_role = True
+                    _write_sse({
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": engine.model_id,
+                        "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+                    })
+
+            stopped_by_str = False
+            try:
+                for chunk_ids, stats in gen_iter:
+                    if chunk_ids and not stopped_by_str:
+                        all_ids.extend(chunk_ids)
+                        cur_text = engine.tok.decode_raw(all_ids) if is_chat else engine.tok.decode(all_ids, skip_special_tokens=True)
+                        for s in stop_strings:
+                            if s in cur_text:
+                                cur_text = cur_text.split(s, 1)[0]
+                                stopped_by_str = True
+                                break
+                        delta = cur_text[len(prev_text) :]
+                        prev_text = cur_text
+                        if delta:
+                            if parser is not None:
+                                _emit_chat_events(parser.feed(delta))
+                            else:
+                                _write_sse({
+                                    "id": req_id,
+                                    "object": "text_completion",
+                                    "created": created,
+                                    "model": engine.model_id,
+                                    "choices": [{"index": 0, "text": delta, "finish_reason": None}],
+                                })
+                    if stats is not None:
+                        final_stats = stats
+            finally:
+                gen_iter.close()
+
+            if parser is not None:
+                _emit_chat_events(parser.flush())
+                finish_reason = "tool_calls" if parser.tool_calls_emitted else final_stats.get("finish_reason", "stop")
+            else:
+                finish_reason = final_stats.get("finish_reason", "stop")
+
+            done_ev: dict[str, Any] = {
                 "id": req_id,
                 "object": "chat.completion.chunk" if is_chat else "text_completion",
                 "created": created,
-                "model": MODEL_ID,
-                "choices": [{"index": 0, "delta": {} if is_chat else None, "text": "" if not is_chat else None, "finish_reason": "stop"}],
+                "model": engine.model_id,
+                "choices": [{"index": 0, "delta": {} if is_chat else None, "text": "" if not is_chat else None, "finish_reason": finish_reason}],
                 "timings": final_stats,
             }
-            self.wfile.write(f"data: {json.dumps(done_ev)}\n\n".encode("utf-8"))
+            if include_usage:
+                n_prompt_tok = int(final_stats.get("prompt_n", len(prompt_ids)))
+                done_ev["usage"] = {
+                    "prompt_tokens": n_prompt_tok,
+                    "completion_tokens": len(all_ids),
+                    "total_tokens": n_prompt_tok + len(all_ids),
+                }
+            _write_sse(done_ev)
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
 
     return Handler
 
 
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class SupervisorServer:
+    """Lightweight CPU HTTP proxy that supervises the GPU worker subprocess for clean ROCm unload/reload."""
+
+    def __init__(
+        self,
+        model_id: str,
+        num_slots: int,
+        max_seq: int,
+        worker_cmd_fn: Callable[[int], list[str]],
+        startup_timeout: float = 600.0,
+        load_on_start: bool = True,
+    ):
+        self.model_id = model_id
+        self.num_slots = num_slots
+        self.max_seq = max_seq
+        self.worker_cmd_fn = worker_cmd_fn
+        self.startup_timeout = startup_timeout
+        self.lifecycle_lock = threading.Lock()
+        self.cond = threading.Condition()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._worker_port = 0
+        self._worker_ready = False
+        self._unloading = False
+        self._in_flight = 0
+        self.last_stats: dict[str, Any] = {}
+        if load_on_start:
+            self.ensure_worker()
+
+    @property
+    def loaded(self) -> bool:
+        p = self._proc
+        return p is not None and p.poll() is None and self._worker_ready
+
+    def _terminate_proc(self, proc: subprocess.Popen[bytes] | None) -> None:
+        if proc is None:
+            return
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
+
+    def shutdown(self) -> None:
+        with self.lifecycle_lock:
+            proc = self._proc
+            with self.cond:
+                self._worker_ready = False
+                self._worker_port = 0
+                self._proc = None
+                self.cond.notify_all()
+            self._terminate_proc(proc)
+
+    def ensure_worker(self) -> int:
+        if self.loaded:
+            return self._worker_port
+        with self.lifecycle_lock:
+            if self.loaded:
+                return self._worker_port
+            if self._proc is not None:
+                self._terminate_proc(self._proc)
+                self._proc = None
+                self._worker_port = 0
+                self._worker_ready = False
+
+            port = _pick_free_port()
+            cmd = self.worker_cmd_fn(port)
+            env = os.environ.copy()
+            env.pop("__PYVENV_LAUNCHER__", None)
+            env.pop("PYTHONHOME", None)
+            print(f"[Qwen4MAX Supervisor] Spawning GPU worker on 127.0.0.1:{port}...", flush=True)
+            proc = subprocess.Popen(cmd, env=env)
+            deadline = time.monotonic() + self.startup_timeout
+            ready_ok = False
+            try:
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        raise RuntimeError(f"GPU worker exited early with code {proc.returncode}")
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                        conn.request("GET", "/health")
+                        resp = conn.getresponse()
+                        body = resp.read()
+                        conn.close()
+                        if resp.status == 200:
+                            data = json.loads(body.decode("utf-8"))
+                            if data.get("loaded", True):
+                                ready_ok = True
+                                break
+                    except Exception:
+                        pass
+                    time.sleep(0.5)
+                if not ready_ok:
+                    raise TimeoutError(f"GPU worker did not become healthy within {self.startup_timeout}s")
+            except Exception:
+                self._terminate_proc(proc)
+                raise
+
+            with self.cond:
+                self._proc = proc
+                self._worker_port = port
+                self._worker_ready = True
+                self._unloading = False
+                self.cond.notify_all()
+            return port
+
+    def unload_worker(self, wait: bool = True, timeout: float = 25.0) -> dict[str, Any]:
+        with self.lifecycle_lock:
+            with self.cond:
+                if self._proc is None or self._proc.poll() is not None:
+                    self._proc = None
+                    self._worker_port = 0
+                    self._worker_ready = False
+                    return {"status": "unloaded", "already_unloaded": True}
+                if not wait and self._in_flight > 0:
+                    raise RuntimeError("Active request in flight")
+                self._unloading = True
+                deadline = time.monotonic() + timeout
+                while self._in_flight > 0:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        self._unloading = False
+                        self.cond.notify_all()
+                        raise TimeoutError("Timed out waiting for active requests before unload")
+                    self.cond.wait(timeout=min(0.5, rem))
+                proc = self._proc
+                self._worker_ready = False
+            self._terminate_proc(proc)
+            with self.cond:
+                self._proc = None
+                self._worker_port = 0
+                self._worker_ready = False
+                self._unloading = False
+                self.cond.notify_all()
+            print(f"[Qwen4MAX Supervisor] Terminated GPU worker for '{self.model_id}'.", flush=True)
+            return {"status": "unloaded", "already_unloaded": False}
+
+    def begin_request(self, timeout: float = 600.0) -> int:
+        deadline = time.monotonic() + timeout
+        while True:
+            port = self.ensure_worker()
+            with self.cond:
+                if self._unloading:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("Server unloading timed out")
+                    self.cond.wait(timeout=min(0.5, rem))
+                    continue
+                if self._proc is None or self._proc.poll() is not None or not self._worker_ready:
+                    self._worker_ready = False
+                    continue
+                self._in_flight += 1
+                return self._worker_port
+
+    def begin_if_loaded(self) -> int | None:
+        with self.cond:
+            if not self.loaded or self._unloading:
+                return None
+            self._in_flight += 1
+            return self._worker_port
+
+    def end_request(self) -> None:
+        with self.cond:
+            self._in_flight = max(0, self._in_flight - 1)
+            self.cond.notify_all()
+
+
+def make_supervisor_handler(sup: SupervisorServer):
+    class ProxyHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            print(f"[HTTP] {self.address_string()} - {fmt % args}", flush=True)
+
+        def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _proxy(self, method: str, port: int, raw_body: bytes | None = None) -> None:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
+            try:
+                headers: dict[str, str] = {}
+                if raw_body is not None:
+                    headers["Content-Type"] = self.headers.get("Content-Type", "application/json")
+                    headers["Content-Length"] = str(len(raw_body))
+                conn.request(method, self.path, body=raw_body, headers=headers)
+                resp = conn.getresponse()
+                ctype = resp.getheader("Content-Type") or "application/json"
+                if "text/event-stream" in ctype.lower():
+                    self.send_response(resp.status)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    while True:
+                        line = resp.fp.readline()
+                        if not line:
+                            break
+                        self.wfile.write(line)
+                        self.wfile.flush()
+                    self.wfile.flush()
+                else:
+                    data = resp.read()
+                    self.send_response(resp.status)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    self.wfile.flush()
+            finally:
+                conn.close()
+
+        def do_GET(self) -> None:
+            path = urlparse(self.path).path
+            if path in ("/v1/models", "/models"):
+                self._send_json(200, {
+                    "object": "list",
+                    "data": [{
+                        "id": sup.model_id,
+                        "object": "model",
+                        "created": int(time.time()),
+                        "owned_by": "modular-max-mojo",
+                        "status": {"value": "loaded" if sup.loaded else "unloaded"},
+                    }],
+                })
+                return
+            if path == "/health":
+                port = sup.begin_if_loaded()
+                if port is None:
+                    self._send_json(200, {
+                        "status": "ok",
+                        "loaded": False,
+                        "model": sup.model_id,
+                        "num_slots": sup.num_slots,
+                        "max_seq": sup.max_seq,
+                    })
+                    return
+                try:
+                    self._proxy("GET", port)
+                except Exception:
+                    self._send_json(200, {"status": "ok", "loaded": False, "model": sup.model_id})
+                finally:
+                    sup.end_request()
+                return
+            if path == "/slots":
+                port = sup.begin_if_loaded()
+                if port is None:
+                    self._send_json(200, {"loaded": False, "num_slots": sup.num_slots, "slots": []})
+                    return
+                try:
+                    self._proxy("GET", port)
+                finally:
+                    sup.end_request()
+                return
+            self._send_json(404, {"error": f"Unknown path {path}"})
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length) if length > 0 else b""
+
+            if path == "/models/unload":
+                body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                wait_flag = str(qs.get("wait", [body.get("wait", "1")])[0]).lower() not in ("0", "false", "no")
+                try:
+                    res = sup.unload_worker(wait=wait_flag)
+                    self._send_json(200, {"model": sup.model_id, **res})
+                except RuntimeError as exc:
+                    self._send_json(409, {"error": str(exc)})
+                except TimeoutError as exc:
+                    self._send_json(504, {"error": str(exc)})
+                return
+
+            if path == "/models/load":
+                port = sup.ensure_worker()
+                port_guard = sup.begin_if_loaded()
+                if port_guard is not None:
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", port_guard, timeout=10.0)
+                        conn.request("GET", "/health")
+                        hdata = json.loads(conn.getresponse().read().decode("utf-8"))
+                        conn.close()
+                    finally:
+                        sup.end_request()
+                else:
+                    hdata = {}
+                self._send_json(200, {"status": "loaded", "model": sup.model_id, **hdata})
+                return
+
+            if path in ("/v1/chat/completions", "/v1/completions", "/v1/cache/save", "/v1/cache/load"):
+                try:
+                    port = sup.begin_request()
+                except Exception as exc:
+                    self._send_json(503, {"error": f"Failed to start worker: {exc}"})
+                    return
+                try:
+                    self._proxy("POST", port, raw_body=raw_body)
+                finally:
+                    sup.end_request()
+                return
+
+            self._send_json(404, {"error": f"Unknown path {path}"})
+
+    return ProxyHandler
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Qwen4-35B-A3B Modular MAX + Mojo OpenAI HTTP Server (512K-1M Context)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8090)
+    ap.add_argument("--model-id", default=DEFAULT_MODEL_ID)
     ap.add_argument("--max-seq", type=int, default=524_288)
     ap.add_argument("--initial-kv-cap", type=int, default=4096)
+    ap.add_argument("--mef-cache-dir", default=DEFAULT_MEF_DIR)
+    ap.add_argument("--no-mef-cache", action="store_true")
     ap.add_argument("--no-mtp", action="store_true")
     ap.add_argument("--no-prefix-cache", action="store_true")
+    ap.add_argument("--num-slots", type=int, default=4, help="Number of concurrent dynamic KV slots (default: 4).")
+    ap.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR, help="Directory for /v1/cache/save and load snapshots.")
+    ap.add_argument("--mmproj", default=None, help="Path to vision mmproj GGUF (auto-detected next to shards if present).")
+    ap.add_argument("--no-vision", action="store_true", help="Disable multimodal vision encoder even if mmproj-BF16.gguf exists.")
+    ap.add_argument("--worker", action="store_true", help="Run directly as GPU worker process (used by SupervisorServer).")
+    ap.add_argument("--no-supervisor", action="store_true", help="Run in-process without supervisor subprocess wrapper.")
+    ap.add_argument("--lazy-load", action="store_true", help="Start HTTP listener unloaded and load worker on demand.")
     ap.add_argument(
         "--shards",
         nargs="+",
@@ -398,24 +1436,92 @@ def main() -> None:
     if not args.shards:
         ap.error("Provide GGUF shard path(s) via --shards or QWEN4_GGUF_SHARDS.")
 
-    engine = Qwen4EngineServer(
-        args.shards,
+    mef_dir = None if args.no_mef_cache else args.mef_cache_dir
+    mmproj_path = resolve_mmproj_path(args.shards, mmproj=args.mmproj, no_vision=args.no_vision)
+
+    if args.worker or args.no_supervisor:
+        engine = Qwen4EngineServer(
+            args.shards,
+            model_id=args.model_id,
+            max_seq=args.max_seq,
+            initial_kv_cap=args.initial_kv_cap,
+            enable_mtp=not args.no_mtp,
+            enable_prefix_cache=not args.no_prefix_cache,
+            mef_cache_dir=mef_dir,
+            mmproj_path=mmproj_path,
+            num_slots=args.num_slots,
+            cache_dir=args.cache_dir,
+        )
+        server = _ReuseThreadingHTTPServer((args.host, args.port), make_handler(engine))
+        assert engine.dec is not None
+        print(
+            f"[Qwen4MAX Worker] Listening on http://{args.host}:{args.port} "
+            f"(model={engine.model_id}, slots={engine.num_slots}, max_seq={args.max_seq:,}, kv_cap={engine.dec.kv_cap:,}, "
+            f"MTP={not args.no_mtp}, vision={engine.dec.has_vision}, prefix_cache={not args.no_prefix_cache}, mef_cache={engine.dec.mef_cache_hit})",
+            flush=True,
+        )
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        return
+
+    def _build_worker_cmd(worker_port: int) -> list[str]:
+        venv_py = Path(sys.prefix) / "bin" / "python"
+        py_exe = str(venv_py) if venv_py.exists() else sys.executable
+        cmd = [
+            py_exe, "-m", "modular_lab.models.qwen4.server",
+            "--worker",
+            "--host", "127.0.0.1",
+            "--port", str(worker_port),
+            "--model-id", str(args.model_id),
+            "--max-seq", str(args.max_seq),
+            "--initial-kv-cap", str(args.initial_kv_cap),
+            "--num-slots", str(args.num_slots),
+            "--cache-dir", str(args.cache_dir or ""),
+        ]
+        if mef_dir is None:
+            cmd.append("--no-mef-cache")
+        else:
+            cmd.extend(["--mef-cache-dir", str(mef_dir)])
+        if args.no_mtp:
+            cmd.append("--no-mtp")
+        if args.no_prefix_cache:
+            cmd.append("--no-prefix-cache")
+        if args.no_vision:
+            cmd.append("--no-vision")
+        elif mmproj_path:
+            cmd.extend(["--mmproj", str(mmproj_path)])
+        cmd.append("--shards")
+        cmd.extend(args.shards)
+        return cmd
+
+    sup = SupervisorServer(
+        model_id=args.model_id,
+        num_slots=args.num_slots,
         max_seq=args.max_seq,
-        initial_kv_cap=args.initial_kv_cap,
-        enable_mtp=not args.no_mtp,
-        enable_prefix_cache=not args.no_prefix_cache,
+        worker_cmd_fn=_build_worker_cmd,
+        load_on_start=not args.lazy_load,
     )
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
+    atexit.register(sup.shutdown)
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        sup.shutdown()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    server = _ReuseThreadingHTTPServer((args.host, args.port), make_supervisor_handler(sup))
     print(
-        f"[Qwen4MAX Server] Listening on http://{args.host}:{args.port} "
-        f"(model={MODEL_ID}, max_seq={args.max_seq:,}, kv_cap={engine.dec.kv_cap:,}, "
-        f"MTP={not args.no_mtp}, prefix_cache={not args.no_prefix_cache})",
+        f"[Qwen4MAX Supervisor] Listening on http://{args.host}:{args.port} "
+        f"(model={args.model_id}, slots={args.num_slots}, loaded={sup.loaded})",
         flush=True,
     )
     try:
         server.serve_forever()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit):
         pass
+    finally:
+        sup.shutdown()
 
 
 if __name__ == "__main__":

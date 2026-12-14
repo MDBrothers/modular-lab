@@ -4,21 +4,26 @@ Tracked next steps for `modular-lab` — covering both daily-driver OpenCode usa
 
 ---
 
-## 1. OpenCode / OpenAI Protocol Parity (`src/modular_lab/models/qwen4/server.py`)
-- [ ] **Tool calling (`tools` / `tool_choice` → `tool_calls`):**
-  - Inject Qwen4 ChatML tool definitions into `format_chat(...)`.
-  - Parse `<tool_call>...</tool_call>` blocks into structured OpenAI `tool_calls` for both non-streaming and SSE streaming responses.
-- [ ] **`reasoning_content` streaming split:**
-  - Parse `<think>...</think>` into `delta.reasoning_content` / `message.reasoning_content` separately from `content`.
-- [ ] **Full sampling & request controls:**
-  - Support `seed`, `min_p`, `top_k`, `repeat_penalty`, `presence_penalty`, and `max_completion_tokens`.
+## 1. OpenCode / OpenAI Protocol & Multimodal Parity (`src/modular_lab/models/qwen4/server.py`, `vision.py`)
+- [x] **Tool calling (`tools` / `tool_choice` → `tool_calls`):**
+  - Inject Qwen4 ChatML tool definitions into `format_chat(...)` (`gguf_tokenizer.py`) with exact tool-result ID ordering.
+  - Parse `<tool_call>...</tool_call>` XML and JSON fallback into structured OpenAI `tool_calls` for both non-streaming and SSE streaming responses.
+- [x] **`reasoning_content` streaming split & `reasoning_effort`:**
+  - Parse `<think>...</think>` into `delta.reasoning_content` / `message.reasoning_content` separately from `content`, supporting `off`/`low`/`medium`/`high`/`xhigh` and `enable_thinking`.
+- [x] **Full sampling & request controls:**
+  - Support `seed`, `min_p`, `top_k`, `repeat_penalty`, `presence_penalty`, `max_completion_tokens`, `stop`, and `stream_options.include_usage`.
+- [x] **Multimodal vision (`mmproj-BF16.gguf` + IMRoPE):**
+  - 27-layer `Qwen4VisionEncoder` (`vision.py`) + `qwen4_qsa_sparse_attn_mrope` (`custom_ops/qsa_sparse_attn.mojo`) + `pos_delta` offset propagation for text decoding after images.
 
-## 2. Startup Time & Deployment Ergonomics
-- [ ] **Cut cold JIT compile time (`~129s` → `< 25s`):**
-  - Investigate compiled MAX graph serialization/caching on disk across process restarts.
-  - Evaluate fusing the full 40-layer trunk into 1–2 MAX `Graph`s (reduces both compile overhead and per-token Python `.execute()` dispatch).
-- [ ] **Safe Vulkan/ROCm backend switcher (Strix Halo):**
-  - Add a helper/systemd template that cleanly unloads Vulkan (`llama-router`) before starting ROCm/MAX (`qwen4-serve`) so the two drivers never overlap on unified memory.
+## 2. Startup Time, Multi-Slot Serving & Deployment Ergonomics
+- [x] **MEF disk caching (`~138s` → `~54–67s` warm reload):**
+  - Graph-prefix SHA-256 fingerprinting (`_compute_mef_fingerprint`) + atomic `export_mefs` / `precompiled_mefs` reload (`--mef-cache-dir`).
+- [x] **4-slot dynamic KV pool, cooperative GPU lock & `.npz` snapshots:**
+  - Lazy per-slot `SlotState` (`--num-slots 4`) with prefix-affinity + LRU scheduling, per-chunk/cycle `gpu_lock` yielding, `GET /slots`, and `POST /v1/cache/{save,load}`.
+- [x] **Worker-supervisor lifecycle & systemd cutover unit (`deploy/qwen4-max.service`):**
+  - Lightweight CPU HTTP supervisor (`SupervisorServer`) with `GET /models`, `POST /models/unload?wait=1` (frees `~108 GB` `MemAvailable` on Strix Halo), `POST /models/load`, and automatic warm-MEF reload on incoming requests.
+- [ ] **Evaluate fusing the full 40-layer trunk into 1–2 MAX `Graph`s:**
+  - Reduces both MEF reload time and per-token Python `.execute()` dispatch overhead.
 
 ## 3. Prefill & Ultra-Long-Context Performance
 - [ ] **Mid-tier `M = 128` / `M = 256` WMMA prefill graph:**
@@ -31,7 +36,5 @@ Tracked next steps for `modular-lab` — covering both daily-driver OpenCode usa
 ## 4. Modular MAX Ecosystem & Broader Model Support
 - [ ] **`max.pipelines` / `max serve` integration:**
   - Register `qwen4` as a native `max.pipelines` architecture backed by `custom_ops/` to leverage Modular's production OpenAI server, continuous batching, and metrics.
-- [ ] **Multimodal vision (`mmproj`):**
-  - Wire Qwen4's ViT vision encoder + projector for image/screenshot inputs.
 - [ ] **Generalize `custom_ops/` for additional GGUF architectures:**
   - Parameterize compile-time MoE/attention constants (`E`, `TOP_K`, `ATTN_D`) so the same Mojo GGUF kernels drop directly into other models (e.g., Qwen3-MoE, Gemma4, DeepSeek, Llama).

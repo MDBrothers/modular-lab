@@ -1,0 +1,184 @@
+import json
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from modular_lab.models.qwen4.decoder import _compute_mef_fingerprint, select_slot_candidate
+from modular_lab.models.qwen4.server import (
+    SupervisorServer,
+    _pick_free_port,
+    _ReuseThreadingHTTPServer,
+    make_supervisor_handler,
+    resolve_snapshot_path,
+)
+
+
+@dataclass
+class _MockSlot:
+    slot_id: int
+    kv_cap: int = 0
+    in_use: bool = False
+    last_used: float = 0.0
+    has_images: bool = False
+    history_tokens: list[int] = field(default_factory=list)
+    checkpoints: list[dict[str, Any]] = field(default_factory=list)
+
+
+class TestSlotsAndSnapshots(unittest.TestCase):
+    def test_select_slot_prefix_affinity_and_lru(self):
+        # 1) Unallocated slots are chosen before evicting warm idle slots when no prefix matches
+        slots = [
+            _MockSlot(slot_id=0, kv_cap=4096, last_used=10.0, history_tokens=[1, 2, 3, 4]),
+            _MockSlot(slot_id=1, kv_cap=0, last_used=0.0),
+            _MockSlot(slot_id=2, kv_cap=4096, last_used=20.0, history_tokens=[100, 101, 102]),
+            _MockSlot(slot_id=3, kv_cap=0, last_used=0.0),
+        ]
+        sid, match = select_slot_candidate(slots, prompt_ids=[50, 51, 52])
+        self.assertEqual(sid, 1)
+        self.assertEqual(match, 0)
+
+        # 2) Longest matching prefix wins (across history_tokens OR checkpoints)
+        slots[1].kv_cap = 4096
+        slots[1].last_used = 30.0
+        slots[1].checkpoints = [{"tokens": [10, 20, 30, 40, 50]}]
+        slots[3].kv_cap = 4096
+        slots[3].last_used = 5.0
+        slots[3].history_tokens = [10, 20, 30]
+        sid, match = select_slot_candidate(slots, prompt_ids=[10, 20, 30, 40, 50, 60])
+        self.assertEqual(sid, 1)
+        self.assertEqual(match, 5)
+
+        # 3) Multimodal requests bypass text prefix affinity and pick LRU idle slot
+        sid_vis, match_vis = select_slot_candidate(slots, prompt_ids=[10, 20, 30, 40, 50, 60], has_images=True)
+        self.assertEqual(sid_vis, 3)
+        self.assertEqual(match_vis, 0)
+
+        # 4) Busy slots are skipped; when all busy, RuntimeError is raised
+        slots[3].in_use = True
+        sid_lru, _ = select_slot_candidate(slots, prompt_ids=[99, 98])
+        self.assertEqual(sid_lru, 0)
+        for s in slots:
+            s.in_use = True
+        with self.assertRaises(RuntimeError):
+            select_slot_candidate(slots, prompt_ids=[1, 2])
+
+    def test_snapshot_path_traversal_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = resolve_snapshot_path(td, "session_alpha")
+            self.assertEqual(p, Path(td).resolve() / "session_alpha.npz")
+            p2 = resolve_snapshot_path(td, "turn-01.npz")
+            self.assertEqual(p2.name, "turn-01.npz")
+
+            for bad in ("", "../secret.npz", "/etc/passwd", "sub/file.npz", "a\\b", ".hidden", "bad name"):
+                with self.assertRaises(ValueError):
+                    resolve_snapshot_path(td, bad)
+
+            with self.assertRaises(ValueError):
+                resolve_snapshot_path("", "valid.npz")
+
+    def test_mef_fingerprint_ignores_runtime_code(self):
+        class _FakeDev:
+            label = "fake"
+            architecture_name = "gfx1151"
+
+            def __repr__(self) -> str:
+                return "Device(type=gpu,id=0)"
+
+        dev = _FakeDev()
+        fp1 = _compute_mef_fingerprint(dev, True, False, 16, 512, has_vision=True)
+        fp2 = _compute_mef_fingerprint(dev, True, False, 16, 512, has_vision=False)
+        self.assertNotEqual(fp1, fp2)
+        self.assertEqual(fp1, _compute_mef_fingerprint(dev, True, False, 16, 512, has_vision=True))
+
+    def test_supervisor_lifecycle_sse_and_auto_reload(self):
+        dummy_worker = """
+import json, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+port = int(sys.argv[1])
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/health":
+            b = json.dumps({"status": "ok", "loaded": True, "mef_cache_hit": True}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        elif self.path == "/slots":
+            b = json.dumps({"loaded": True, "num_slots": 4, "slots": []}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(n).decode()) if n else {}
+        if body.get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for tok in ("hello ", "world"):
+                ev = {"choices": [{"delta": {"content": tok}, "finish_reason": None}]}
+                self.wfile.write(f"data: {json.dumps(ev)}\\n\\n".encode())
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\\n\\n"); self.wfile.flush()
+        else:
+            b = json.dumps({"choices": [{"message": {"content": "reloaded-ok"}}]}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+"""
+        sup = SupervisorServer(
+            model_id="qwen4-test",
+            num_slots=4,
+            max_seq=524288,
+            worker_cmd_fn=lambda p: [sys.executable, "-c", dummy_worker, str(p)],
+            startup_timeout=15.0,
+            load_on_start=True,
+        )
+        proxy_port = _pick_free_port()
+        httpd = _ReuseThreadingHTTPServer(("127.0.0.1", proxy_port), make_supervisor_handler(sup))
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            def _get(path):
+                with urllib.request.urlopen(f"http://127.0.0.1:{proxy_port}{path}", timeout=10) as r:
+                    return json.loads(r.read().decode())
+
+            def _post(path, payload):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{proxy_port}{path}",
+                    data=json.dumps(payload).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    return r.read().decode()
+
+            self.assertEqual(_get("/models")["data"][0]["status"]["value"], "loaded")
+            pid1 = sup._proc.pid
+            sse_raw = _post("/v1/chat/completions", {"stream": True, "messages": []})
+            self.assertIn("hello ", sse_raw)
+            self.assertIn("data: [DONE]", sse_raw)
+
+            ures = json.loads(_post("/models/unload?wait=1", {}))
+            self.assertEqual(ures["status"], "unloaded")
+            self.assertEqual(_get("/models")["data"][0]["status"]["value"], "unloaded")
+            self.assertFalse(_get("/health")["loaded"])
+            self.assertIsNone(sup._proc)
+
+            # Incoming request while unloaded triggers auto-reload
+            r2 = json.loads(_post("/v1/chat/completions", {"stream": False, "messages": []}))
+            self.assertEqual(r2["choices"][0]["message"]["content"], "reloaded-ok")
+            self.assertEqual(_get("/models")["data"][0]["status"]["value"], "loaded")
+            self.assertNotEqual(sup._proc.pid, pid1)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            sup.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()

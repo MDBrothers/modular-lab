@@ -1,0 +1,190 @@
+"""Unit tests for Qwen4 ChatML tools, reasoning split, streaming parser, sampling, and MEF fingerprint."""
+from __future__ import annotations
+
+import json
+import unittest
+
+import numpy as np
+
+from modular_lab.models.qwen4.decoder import Qwen4MAXDecoder, _compute_mef_fingerprint
+from modular_lab.models.qwen4.gguf_tokenizer import Qwen4GGUFTokenizer, resolve_reasoning_effort
+from modular_lab.models.qwen4.server import ChatStreamParser, parse_tool_call_block
+
+
+class _DummyField:
+    def __init__(self, val):
+        self._val = val
+
+    def contents(self):
+        return self._val
+
+
+class _DummyReader:
+    def __init__(self):
+        # Minimal valid byte-level BPE vocab + special tokens
+        vocab = [chr(97 + i) for i in range(26)] + [
+            " ", "\n", "{", "}", ":", '"', "<|endoftext|>", "<|im_start|>", "<|im_end|>",
+            "<think>", "</think>", "<tool_call>", "</tool_call>",
+            "<|vision_start|>", "<|vision_end|>", "<|image_pad|>",
+        ]
+        ttypes = [1] * 32 + [3] * (len(vocab) - 32)
+        self.fields = {
+            "tokenizer.ggml.tokens": _DummyField(vocab),
+            "tokenizer.ggml.merges": _DummyField([]),
+            "tokenizer.ggml.token_type": _DummyField(ttypes),
+            "tokenizer.ggml.eos_token_id": _DummyField(vocab.index("<|endoftext|>")),
+        }
+
+
+class _DummyLoader:
+    def __init__(self):
+        self.readers = [_DummyReader()]
+
+
+class TestServerProtocol(unittest.TestCase):
+    def test_effort_resolution(self):
+        self.assertEqual(resolve_reasoning_effort(None, None), "high")
+        self.assertEqual(resolve_reasoning_effort(False, None), "off")
+        self.assertEqual(resolve_reasoning_effort(None, "none"), "off")
+        self.assertEqual(resolve_reasoning_effort(None, "low"), "low")
+        self.assertEqual(resolve_reasoning_effort(None, "medium"), "high")
+        self.assertEqual(resolve_reasoning_effort(True, "xhigh"), "xhigh")
+
+    def test_format_chat_tools_and_history(self):
+        tok = Qwen4GGUFTokenizer(_DummyLoader())
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "blender_inspect_asset",
+                    "description": "Inspect mesh",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "input_path": {"type": "string"},
+                            "verbose": {"type": "boolean"},
+                        },
+                        "required": ["input_path"],
+                    },
+                },
+            }
+        ]
+        msgs = [
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": [{"type": "text", "text": "Check"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}]},
+            {
+                "role": "assistant",
+                "reasoning_content": "Let me inspect it.",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "blender_inspect_asset", "arguments": '{"input_path":"a.glb","verbose":true}'}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": '{"tris": 10000}'},
+        ]
+        s_low = tok.format_chat(msgs, tools=tools, reasoning_effort="low")
+        self.assertIn("Reasoning effort is set to low.", s_low)
+        self.assertIn("<tools>", s_low)
+        self.assertIn("<|vision_start|><|image_pad|><|vision_end|>", s_low)
+        self.assertIn("<think>Let me inspect it.</think>", s_low)
+        self.assertIn("<function=blender_inspect_asset>\n<parameter=input_path>\na.glb\n</parameter>\n<parameter=verbose>\ntrue\n</parameter>\n</function>", s_low)
+        self.assertTrue(s_low.endswith("<|im_start|>assistant\n<think>"))
+
+        s_off = tok.format_chat([{"role": "user", "content": "hi"}], reasoning_effort="off")
+        self.assertIn("Reasoning effort is set to off.", s_off)
+        self.assertTrue(s_off.endswith("<|im_start|>assistant\n<think></think>"))
+
+    def test_parse_tool_call_xml_and_json_fallback(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "clean_game_mesh",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "input_path": {"type": "string"},
+                            "target_tris": {"type": "integer"},
+                            "lods": {"type": "array"},
+                            "ground_pivot": {"type": "boolean"},
+                        },
+                    },
+                },
+            }
+        ]
+        block = (
+            "\n<function=clean_game_mesh>\n"
+            "<parameter=input_path>\n1234\n</parameter>\n"
+            "<parameter=target_tris>\n10000\n</parameter>\n"
+            "<parameter=lods>\n[0.5, 0.25]\n</parameter>\n"
+            "<parameter=ground_pivot>\ntrue\n</parameter>\n"
+            "</function>\n"
+        )
+        calls = parse_tool_call_block(block, tools)
+        self.assertEqual(len(calls), 1)
+        args = json.loads(calls[0]["function"]["arguments"])
+        self.assertEqual(calls[0]["function"]["name"], "clean_game_mesh")
+        # Schema forces "string" even when text looks numeric!
+        self.assertEqual(args["input_path"], "1234")
+        self.assertEqual(args["target_tris"], 10000)
+        self.assertEqual(args["lods"], [0.5, 0.25])
+        self.assertIs(args["ground_pivot"], True)
+
+        jcalls = parse_tool_call_block('{"name":"ping","arguments":{"x":2}}', [])
+        self.assertEqual(len(jcalls), 1)
+        self.assertEqual(jcalls[0]["function"]["name"], "ping")
+        self.assertEqual(json.loads(jcalls[0]["function"]["arguments"]), {"x": 2})
+
+    def test_streaming_parser_chunk_boundaries(self):
+        raw = (
+            "Need to check mesh.</think>\n"
+            "Inspecting now:\n"
+            "<tool_call>\n<function=inspect>\n<parameter=path>\nhero.glb\n</parameter>\n</function>\n</tool_call>\n"
+            "Done."
+        )
+        # Feed 2 characters at a time across every possible tag boundary!
+        p = ChatStreamParser(start_in_think=True, tools=[])
+        evs = []
+        for i in range(0, len(raw), 2):
+            evs.extend(p.feed(raw[i : i + 2]))
+        evs.extend(p.flush())
+
+        r_txt = "".join(e["reasoning_content"] for e in evs if "reasoning_content" in e)
+        c_txt = "".join(e["content"] for e in evs if "content" in e)
+        tcs = [tc for e in evs if "tool_calls" in e for tc in e["tool_calls"]]
+
+        self.assertEqual(r_txt, "Need to check mesh.")
+        self.assertNotIn("</think>", r_txt)
+        self.assertNotIn("<tool_call>", c_txt)
+        self.assertEqual(c_txt, "Inspecting now:\nDone.")
+        self.assertEqual(len(tcs), 1)
+        self.assertEqual(tcs[0]["function"]["name"], "inspect")
+        self.assertEqual(json.loads(tcs[0]["function"]["arguments"]), {"path": "hero.glb"})
+
+    def test_sampling_penalties_and_seed(self):
+        logits = np.array([10.0, 9.5, 8.0, 2.0, -5.0], dtype=np.float32)
+        p_raw = Qwen4MAXDecoder._logits_to_probs(logits, temperature=0.8, top_p=1.0, top_k=2)
+        self.assertGreater(p_raw[0], 0.0)
+        self.assertGreater(p_raw[1], 0.0)
+        self.assertEqual(p_raw[2], 0.0)
+
+        p_min = Qwen4MAXDecoder._logits_to_probs(logits, temperature=1.0, top_p=1.0, min_p=0.5)
+        self.assertEqual(p_min[2], 0.0)
+
+        penalized = Qwen4MAXDecoder.apply_penalties(logits, recent_tokens=[0], repeat_penalty=2.0, presence_penalty=1.0)
+        self.assertLess(penalized[0], logits[1])  # tok 0 dropped from 10 to 4.0 -> tok 1 wins
+
+        s1 = Qwen4MAXDecoder.sample_logits(logits, temperature=0.7, top_p=0.9, rng=np.random.default_rng(42))
+        s2 = Qwen4MAXDecoder.sample_logits(logits, temperature=0.7, top_p=0.9, rng=np.random.default_rng(42))
+        self.assertEqual(s1, s2)
+
+    def test_mef_fingerprint_stable(self):
+        fp1 = _compute_mef_fingerprint("gfx1151", True, False, 16, 512)
+        fp2 = _compute_mef_fingerprint("gfx1151", True, False, 16, 512)
+        fp3 = _compute_mef_fingerprint("gfx1151", False, False, 16, 512)
+        self.assertEqual(fp1, fp2)
+        self.assertNotEqual(fp1, fp3)
+
+
+if __name__ == "__main__":
+    unittest.main()

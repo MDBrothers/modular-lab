@@ -14,12 +14,17 @@ Features:
 """
 from __future__ import annotations
 
+import hashlib
 import math
+import os
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+import max.engine as max_engine
 import numpy as np
 from max.driver import Accelerator, Buffer
 from max.dtype import DType
@@ -27,6 +32,7 @@ from max.engine import InferenceSession
 from max.graph import BufferType, DeviceRef, Graph, TensorType, TensorValue, ops
 
 from .gguf_loader import Qwen4GGUFLoader
+from .vision import Qwen4VisionEncoder
 from ...layers.fixed_point import CUSTOM_OPS_DIR, fixed_point_linear
 from ...quant_utils import f32_to_bf16_u16
 
@@ -34,6 +40,7 @@ N_LAYERS = 40
 FULL_ATTN_LAYERS = frozenset(i for i in range(N_LAYERS) if (i + 1) % 4 == 0)
 PLE_LAYER = 1
 MTP_LAYER = 40
+IMAGE_PAD_ID = 248056
 
 H = 2048
 HC = 4
@@ -649,17 +656,26 @@ def _attn_layer_body(
     pos_t: TensorValue,
     w: list[Any],
     M: int,
+    pos_thw: TensorValue | None = None,
 ) -> TensorValue:
     dev = DeviceRef.GPU()
     cur, attn_inj = _hc_mix_q6k(streams, w[0], w[1], w[2], w[3], M=M)
     qkv_all = fixed_point_linear(cur, w[4], w[5], ATTN_QKV, bits=8)
     qk_idx = fixed_point_linear(cur, w[10], w[11], IDX_QK, bits=8)
-    gated_attn = ops.inplace_custom(
-        "qwen4_qsa_sparse_attn",
-        device=dev,
-        values=[*qsa_bufs, qkv_all, qk_idx, w[6], w[7], w[12], w[13], pos_t],
-        out_types=[TensorType(DType.bfloat16, (M, ATTN_HQ * ATTN_D), dev)],
-    )[0]
+    if pos_thw is not None:
+        gated_attn = ops.inplace_custom(
+            "qwen4_qsa_sparse_attn_mrope",
+            device=dev,
+            values=[*qsa_bufs, qkv_all, qk_idx, w[6], w[7], w[12], w[13], pos_t, pos_thw],
+            out_types=[TensorType(DType.bfloat16, (M, ATTN_HQ * ATTN_D), dev)],
+        )[0]
+    else:
+        gated_attn = ops.inplace_custom(
+            "qwen4_qsa_sparse_attn",
+            device=dev,
+            values=[*qsa_bufs, qkv_all, qk_idx, w[6], w[7], w[12], w[13], pos_t],
+            out_types=[TensorType(DType.bfloat16, (M, ATTN_HQ * ATTN_D), dev)],
+        )[0]
     attn_res = fixed_point_linear(gated_attn, w[8], w[9], H, bits=8)
     streams = _hc_combine(streams, attn_res, attn_inj, M=M)
 
@@ -714,15 +730,20 @@ def _build_gdn_layer_graph(M: int = 1, verify_snapshots: bool = False) -> Graph:
     return g
 
 
-def _build_attn_layer_graph(M: int = 1) -> Graph:
+def _build_attn_layer_graph(M: int = 1, mrope: bool = False) -> Graph:
     """Native GGUF Full-Attention layer w/ QSA Sparse Indexer + Dynamic INT8 KV (symbolic capacity!)."""
     dev = DeviceRef.GPU()
     qsa_t = _qsa_state_types()
-    base_inputs: list[Any] = [TensorType(DType.bfloat16, (M, HC, H), dev)] + qsa_t + [TensorType(DType.int32, (1,), dev)]
+    base_inputs: list[Any] = [TensorType(DType.bfloat16, (M, HC, H), dev)] + qsa_t + [TensorType(DType.int32, ("p_len",), dev)]
+    if mrope:
+        base_inputs.append(TensorType(DType.int32, (M, 3), dev))
     n_qsa = len(qsa_t)
-    with Graph(f"qwen4_attn_m{M}", input_types=base_inputs + _attn_weight_types(M), custom_extensions=[CUSTOM_OPS_DIR]) as g:
+    w_off = 3 + n_qsa if mrope else 2 + n_qsa
+    gname = f"qwen4_attn_{'mrope_' if mrope else ''}m{M}"
+    with Graph(gname, input_types=base_inputs + _attn_weight_types(M), custom_extensions=[CUSTOM_OPS_DIR]) as g:
         inp = list(g.inputs)
-        streams = _attn_layer_body(inp[0], inp[1 : 1 + n_qsa], inp[1 + n_qsa], inp[2 + n_qsa :], M=M)
+        pos_thw = inp[2 + n_qsa] if mrope else None
+        streams = _attn_layer_body(inp[0], inp[1 : 1 + n_qsa], inp[1 + n_qsa], inp[w_off:], M=M, pos_thw=pos_thw)
         g.output(streams)
     return g
 
@@ -743,7 +764,7 @@ def _build_superblock_graph(M: int = 1, verify_snapshots: bool = False) -> Graph
     for _ in range(3):
         inputs.extend(st_types)
     inputs.extend(qsa_t)
-    inputs.append(TensorType(DType.int32, (1,), dev))
+    inputs.append(TensorType(DType.int32, ("p_len",), dev))
     for _ in range(3):
         inputs.extend(gdn_wt)
     inputs.extend(attn_wt)
@@ -842,7 +863,7 @@ def _build_attn_wmma_prefill_graph(M: int = 512) -> Graph:
     dev = DeviceRef.GPU()
     qsa_t = _qsa_state_types()
     n_qsa = len(qsa_t)
-    base_inputs: list[Any] = [TensorType(DType.bfloat16, (M, HC, H), dev)] + qsa_t + [TensorType(DType.int32, (1,), dev)]
+    base_inputs: list[Any] = [TensorType(DType.bfloat16, (M, HC, H), dev)] + qsa_t + [TensorType(DType.int32, ("p_len",), dev)]
     off = len(base_inputs)
     weight_inputs: list[Any] = [
         # HC Attn (0..3)
@@ -905,7 +926,7 @@ def _build_attn_wmma_prefill_graph(M: int = 512) -> Graph:
     return g
 
 
-def _build_mtp_kv_prefill_graph(M: int) -> Graph:
+def _build_mtp_kv_prefill_graph(M: int, mrope: bool = False) -> Graph:
     """Fast batched Layer-40 MTP INT8 KV + QSA Indexer Pool fill for prefill!"""
     dev = DeviceRef.GPU()
     qsa_t = _qsa_state_types()
@@ -914,8 +935,10 @@ def _build_mtp_kv_prefill_graph(M: int) -> Graph:
         TensorType(DType.bfloat16, (M, H), dev),      # 0: tok_embd e
         TensorType(DType.bfloat16, (M, HC, H), dev),  # 1: h_prev
     ] + qsa_t + [
-        TensorType(DType.int32, (1,), dev),           # 2 + n_qsa: pos0
+        TensorType(DType.int32, ("p_len",), dev),     # 2 + n_qsa: pos0
     ]
+    if mrope:
+        base_inputs.append(TensorType(DType.int32, (M, 3), dev))  # 3 + n_qsa: pos_thw
     off = len(base_inputs)
     weight_inputs: list[Any] = [
         # Only the 15 weights needed up through KV + QSA Indexer write (0..14):
@@ -935,11 +958,13 @@ def _build_mtp_kv_prefill_graph(M: int) -> Graph:
         TensorType(DType.float32, (IDX_DIM,), dev),                   # 13: idx_q_norm
         TensorType(DType.float32, (IDX_DIM,), dev),                   # 14: idx_k_norm
     ]
-    with Graph(f"qwen4_mtp_kv_m{M}", input_types=base_inputs + weight_inputs, custom_extensions=[CUSTOM_OPS_DIR]) as g:
+    gname = f"qwen4_mtp_kv_{'mrope_' if mrope else ''}m{M}"
+    with Graph(gname, input_types=base_inputs + weight_inputs, custom_extensions=[CUSTOM_OPS_DIR]) as g:
         inp = list(g.inputs)
         e_emb, h_in = inp[0], inp[1]
         qsa_bufs = inp[2 : 2 + n_qsa]
         pos_t = inp[2 + n_qsa]
+        pos_thw = inp[3 + n_qsa] if mrope else None
         w = inp[off:]
         eh_in = ops.custom(
             "qwen4_mtp_eh_norm_concat",
@@ -952,12 +977,20 @@ def _build_mtp_kv_prefill_graph(M: int) -> Graph:
         cur, _ = _hc_mix_wmma_q5k(streams, w[3], w[4], w[5], w[6], M=M)
         qkv_all = _wmma_linear_w8(cur, w[7], w[8], ATTN_QKV)
         qk_idx = _wmma_linear_w8(cur, w[11], w[12], IDX_QK)
-        gated_attn = ops.inplace_custom(
-            "qwen4_qsa_sparse_attn",
-            device=dev,
-            values=[*qsa_bufs, qkv_all, qk_idx, w[9], w[10], w[13], w[14], pos_t],
-            out_types=[TensorType(DType.bfloat16, (M, ATTN_HQ * ATTN_D), dev)],
-        )[0]
+        if pos_thw is not None:
+            gated_attn = ops.inplace_custom(
+                "qwen4_qsa_sparse_attn_mrope",
+                device=dev,
+                values=[*qsa_bufs, qkv_all, qk_idx, w[9], w[10], w[13], w[14], pos_t, pos_thw],
+                out_types=[TensorType(DType.bfloat16, (M, ATTN_HQ * ATTN_D), dev)],
+            )[0]
+        else:
+            gated_attn = ops.inplace_custom(
+                "qwen4_qsa_sparse_attn",
+                device=dev,
+                values=[*qsa_bufs, qkv_all, qk_idx, w[9], w[10], w[13], w[14], pos_t],
+                out_types=[TensorType(DType.bfloat16, (M, ATTN_HQ * ATTN_D), dev)],
+            )[0]
         g.output(gated_attn)
     return g
 
@@ -1003,7 +1036,7 @@ def _build_head_graph(M: int = 1) -> Graph:
     return g
 
 
-def _build_mtp_graph(emit_logits: bool = True) -> Graph:
+def _build_mtp_graph(emit_logits: bool = True, mrope: bool = False) -> Graph:
     """Layer-40 MTP block w/ QSA Sparse Indexer + Dynamic INT8 KV (symbolic capacity!).
 
     emit_logits=True  : draft step -> returns (res_hc [1, 4, 2048], draft_logits [1, VOCAB])
@@ -1016,8 +1049,10 @@ def _build_mtp_graph(emit_logits: bool = True) -> Graph:
         TensorType(DType.bfloat16, (1, H), dev),      # 0: tok_embd e_{p+1}
         TensorType(DType.bfloat16, (1, HC, H), dev),  # 1: h_p
     ] + qsa_t + [
-        TensorType(DType.int32, (1,), dev),           # 2 + n_qsa: pos
+        TensorType(DType.int32, ("p_len",), dev),     # 2 + n_qsa: pos
     ]
+    if mrope:
+        base_inputs.append(TensorType(DType.int32, (1, 3), dev))  # 3 + n_qsa: pos_thw
     off = len(base_inputs)
     weight_inputs: list[Any] = [
         # MTP input projection (0..2)
@@ -1066,11 +1101,13 @@ def _build_mtp_graph(emit_logits: bool = True) -> Graph:
             TensorType(DType.uint8, (VOCAB, Q6K_H_BYTES), dev),       # 34: shared lm_head Q6_K
         ])
 
-    with Graph(f"qwen4_mtp_{'draft' if emit_logits else 'kv'}", input_types=base_inputs + weight_inputs, custom_extensions=[CUSTOM_OPS_DIR]) as g:
+    gname = f"qwen4_mtp_{'mrope_' if mrope else ''}{'draft' if emit_logits else 'kv'}"
+    with Graph(gname, input_types=base_inputs + weight_inputs, custom_extensions=[CUSTOM_OPS_DIR]) as g:
         inp = list(g.inputs)
         e_emb, h_in = inp[0], inp[1]
         qsa_bufs = inp[2 : 2 + n_qsa]
         pos_t = inp[2 + n_qsa]
+        pos_thw = inp[3 + n_qsa] if mrope else None
         w = inp[off:]
 
         # 1) [rms_norm_2048(e) ; rms_norm_8192(h)_c] -> eh_proj -> [1, 4, 2048]
@@ -1092,12 +1129,20 @@ def _build_mtp_graph(emit_logits: bool = True) -> Graph:
         cur, attn_inj = _hc_mix_q5k(streams, w[3], w[4], w[5], w[6])
         qkv_all = fixed_point_linear(cur, w[7], w[8], ATTN_QKV, bits=8)
         qk_idx = fixed_point_linear(cur, w[13], w[14], IDX_QK, bits=8)
-        gated_attn = ops.inplace_custom(
-            "qwen4_qsa_sparse_attn",
-            device=dev,
-            values=[*qsa_bufs, qkv_all, qk_idx, w[9], w[10], w[15], w[16], pos_t],
-            out_types=[TensorType(DType.bfloat16, (1, ATTN_HQ * ATTN_D), dev)],
-        )[0]
+        if pos_thw is not None:
+            gated_attn = ops.inplace_custom(
+                "qwen4_qsa_sparse_attn_mrope",
+                device=dev,
+                values=[*qsa_bufs, qkv_all, qk_idx, w[9], w[10], w[15], w[16], pos_t, pos_thw],
+                out_types=[TensorType(DType.bfloat16, (1, ATTN_HQ * ATTN_D), dev)],
+            )[0]
+        else:
+            gated_attn = ops.inplace_custom(
+                "qwen4_qsa_sparse_attn",
+                device=dev,
+                values=[*qsa_bufs, qkv_all, qk_idx, w[9], w[10], w[15], w[16], pos_t],
+                out_types=[TensorType(DType.bfloat16, (1, ATTN_HQ * ATTN_D), dev)],
+            )[0]
         attn_res = fixed_point_linear(gated_attn, w[11], w[12], H, bits=8)
         streams = _hc_combine(streams, attn_res, attn_inj, M=1)
 
@@ -1169,6 +1214,132 @@ def _build_mtp_graph(emit_logits: bool = True) -> Graph:
     return g
 
 
+def compute_mrope_positions(
+    token_ids: list[int],
+    image_grids: list[tuple[int, int, int]],
+    image_pad_id: int = IMAGE_PAD_ID,
+    start_pos: int = 0,
+) -> tuple[np.ndarray, int]:
+    """Build Qwen4/Qwen3-VL IMRoPE 3D positions (T, H, W) [N, 3] and final pos_delta."""
+    n = len(token_ids)
+    pos_thw = np.empty((n, 3), dtype=np.int32)
+    p = int(start_pos)
+    img_idx = 0
+    i = 0
+    while i < n:
+        if token_ids[i] == image_pad_id:
+            if img_idx >= len(image_grids):
+                raise ValueError(f"More <|image_pad|> spans than image_grids ({len(image_grids)})")
+            _pt, ph, pw = image_grids[img_idx]
+            img_idx += 1
+            expected = ph * pw
+            span_start = i
+            while i < n and token_ids[i] == image_pad_id:
+                i += 1
+            span_len = i - span_start
+            if span_len != expected:
+                raise ValueError(f"Image span {img_idx - 1} length {span_len} != expected {ph}*{pw}={expected}")
+            for k in range(span_len):
+                pos_thw[span_start + k, 0] = p
+                pos_thw[span_start + k, 1] = p + (k // pw)
+                pos_thw[span_start + k, 2] = p + (k % pw)
+            p += max(ph, pw)
+        else:
+            pos_thw[i, 0] = p
+            pos_thw[i, 1] = p
+            pos_thw[i, 2] = p
+            p += 1
+            i += 1
+    if img_idx != len(image_grids):
+        raise ValueError(f"Expected {len(image_grids)} image spans, found {img_idx}")
+    pos_delta = p - (int(start_pos) + n)
+    return pos_thw, pos_delta
+
+
+def _compute_mef_fingerprint(
+    dev: Any,
+    enable_mtp: bool,
+    enable_m4: bool,
+    prefill_chunk: int,
+    prefill_wmma_chunk: int,
+    has_vision: bool = False,
+) -> str:
+    h = hashlib.sha256()
+    max_ver = str(getattr(max_engine, "__version__", "unknown"))
+    dev_sig = f"{dev!r}|{getattr(dev, 'label', '')}|{getattr(dev, 'architecture_name', '')}"
+    h.update(f"{max_ver}|{dev_sig}|mtp={enable_mtp}|m4={enable_m4}|mp={prefill_chunk}|wmma={prefill_wmma_chunk}|vis={has_vision}|".encode())
+    for fp in sorted(CUSTOM_OPS_DIR.glob("*.mojo")):
+        h.update(fp.name.encode())
+        h.update(fp.read_bytes())
+    # Hash only graph/op definitions above _compute_mef_fingerprint so runtime-only updates keep MEFs warm.
+    graph_prefix = Path(__file__).read_text(encoding="utf-8").split("def _compute_mef_fingerprint", 1)[0]
+    h.update(graph_prefix.encode("utf-8"))
+    if has_vision:
+        vp = Path(__file__).with_name("vision.py")
+        if vp.is_file():
+            h.update(vp.read_bytes())
+    return h.hexdigest()[:16]
+
+
+@dataclass
+class SlotState:
+    slot_id: int
+    kv_cap: int = 0
+    pool_cap: int = 0
+    qsa_caches: dict[int, dict[str, Buffer]] = field(default_factory=dict)
+    mtp_qsa_cache: dict[str, Buffer] | None = None
+    gdn_conv_states: dict[int, Buffer] = field(default_factory=dict)
+    gdn_ssm_states: dict[int, Buffer] = field(default_factory=dict)
+    ple_conv_hist: Buffer | None = None
+    pos: int = 0
+    pos_delta: int = 0
+    mtp_pos: int = 0
+    mtp_pending_h: Buffer | None = None
+    history_tokens: list[int] = field(default_factory=list)
+    checkpoints: list[dict[str, Any]] = field(default_factory=list)
+    in_use: bool = False
+    last_used: float = 0.0
+    has_images: bool = False
+
+
+def select_slot_candidate(
+    slots: list[Any],
+    prompt_ids: list[int] | None = None,
+    has_images: bool = False,
+) -> tuple[int, int]:
+    """Choose best idle slot via longest matching prefix (text) or LRU eviction -> (slot_id, matched_len)."""
+    idle = [s for s in slots if not s.in_use]
+    if not idle:
+        raise RuntimeError("No idle slots available")
+
+    if not has_images and prompt_ids:
+        best_slot = None
+        best_len = 0
+        n_prompt = len(prompt_ids)
+        for s in idle:
+            if s.has_images or s.kv_cap == 0:
+                continue
+            cand_best = 0
+            n_hist = len(s.history_tokens)
+            if 0 < n_hist < n_prompt and prompt_ids[:n_hist] == s.history_tokens:
+                cand_best = max(cand_best, n_hist)
+            for cp in s.checkpoints:
+                toks = cp["tokens"]
+                n_cp = len(toks)
+                if 0 < n_cp < n_prompt and prompt_ids[:n_cp] == toks:
+                    cand_best = max(cand_best, n_cp)
+            if cand_best > best_len or (
+                cand_best > 0 and cand_best == best_len and best_slot is not None and s.last_used > best_slot.last_used
+            ):
+                best_len = cand_best
+                best_slot = s
+        if best_slot is not None and best_len > 0:
+            return best_slot.slot_id, best_len
+
+    lru = min(idle, key=lambda s: (s.last_used, s.slot_id))
+    return lru.slot_id, 0
+
+
 class Qwen4MAXDecoder:
     """Live 40-layer + Layer-40 MTP Qwen4-35B-A3B engine on MAX 27.1 + Mojo 1.4 (512K-1M Long Context!)."""
 
@@ -1181,18 +1352,38 @@ class Qwen4MAXDecoder:
         initial_kv_cap: int = INITIAL_KV_CAP,
         enable_m4: bool = False,
         max_checkpoints: int = 6,
+        mef_cache_dir: str | Path | None = None,
+        warm_ple_async: bool = False,
+        mmproj_path: str | Path | None = None,
+        num_slots: int = 1,
     ):
         self.dev = Accelerator()
         self.cpu_dev = Buffer.from_numpy(np.zeros(1, dtype=np.uint8)).device
-        self.sess = InferenceSession(devices=[self.dev])
+        self.prefill_chunk = 16
+        self.prefill_wmma_chunk = 512
         self.max_seq = max(64, ((int(max_seq) + 63) // 64) * 64)
         self.initial_kv_cap = min(self.max_seq, max(256, ((int(initial_kv_cap) + 63) // 64) * 64))
+        self.num_slots = max(1, int(num_slots))
+        self.slots: list[SlotState] = [SlotState(slot_id=i) for i in range(self.num_slots)]
+        self._bound_slot_id: int = -1
         self.kv_cap = 0
         self.pool_cap = 0
+        self.pos = 0
+        self.pos_delta = 0
+        self.mtp_pos = 0
+        self.qsa_caches: dict[int, dict[str, Buffer]] = {}
+        self.mtp_qsa_cache: dict[str, Buffer] = {}
+        self.gdn_conv_states: dict[int, Buffer] = {}
+        self.gdn_ssm_states: dict[int, Buffer] = {}
+        self.history_tokens: list[int] = []
         self.enable_mtp = enable_mtp
         self.enable_m4 = enable_m4
         self.max_checkpoints = max_checkpoints
         self._checkpoints: list[dict[str, Any]] = []
+        self.mef_cache_hit = False
+        self.mmproj_path = str(mmproj_path) if mmproj_path else None
+        self.has_vision = self.mmproj_path is not None
+        self.vision: Qwen4VisionEncoder | None = None
 
         t0 = time.perf_counter()
         print(
@@ -1205,61 +1396,106 @@ class Qwen4MAXDecoder:
             print("[Qwen4MAX] Warning: blk.40 MTP weights not found; disabling MTP.", flush=True)
             self.enable_mtp = False
 
-        print(f"[Qwen4MAX] Compiling symbolic-capacity MAX + Mojo graphs (MTP={self.enable_mtp})...", flush=True)
+        def _compile_all(sess: InferenceSession) -> None:
+            # M=1 single-token decode graphs + fused 4-layer super-block (4x fewer host calls!)
+            self.ple_model = sess.load(_build_ple_graph(M=1))
+            self.gdn_model = sess.load(_build_gdn_layer_graph(M=1, verify_snapshots=False))
+            self.attn_model = sess.load(_build_attn_layer_graph(M=1))
+            self.super_m1_model = sess.load(_build_superblock_graph(M=1, verify_snapshots=False))
+            self.head_model = sess.load(_build_head_graph(M=1))
+
+            # M=16 chunked batched prompt prefill graphs (medium tail)
+            self.ple_mp_model = sess.load(_build_ple_graph(M=self.prefill_chunk))
+            self.gdn_mp_model = sess.load(_build_gdn_layer_graph(M=self.prefill_chunk, verify_snapshots=False))
+            self.attn_mp_model = sess.load(_build_attn_layer_graph(M=self.prefill_chunk))
+
+            # Stage 7/8: M=512 Fused Dequant-WMMA + WY-GDN + WMMA-16 MoE + QSA Sparse prefill graphs!
+            self.ple_wmma_model = sess.load(_build_ple_graph(M=self.prefill_wmma_chunk))
+            self.gdn_wmma_model = sess.load(_build_gdn_wmma_prefill_graph(M=self.prefill_wmma_chunk))
+            self.attn_wmma_model = sess.load(_build_attn_wmma_prefill_graph(M=self.prefill_wmma_chunk))
+            self._gdn_conv_scratch = Buffer.from_numpy(
+                np.zeros((self.prefill_wmma_chunk, GDN_CONV_C), dtype=np.float32)
+            ).to(self.dev)
+
+            # Tiny GPU-to-GPU prefix copy graphs for zero-recompile dynamic paged KV growth!
+            self._cp_i8_3d = sess.load(_build_copy_prefix_graph("qwen4_copy_prefix_i8", DType.int8, 3, "qwen4_cp_i8_3d"))
+            self._cp_i8_2d = sess.load(_build_copy_prefix_graph("qwen4_copy_prefix_i8", DType.int8, 2, "qwen4_cp_i8_2d"))
+            self._cp_bf16_3d = sess.load(_build_copy_prefix_graph("qwen4_copy_prefix_bf16", DType.bfloat16, 3, "qwen4_cp_bf16_3d"))
+            self._cp_bf16_2d = sess.load(_build_copy_prefix_graph("qwen4_copy_prefix_bf16", DType.bfloat16, 2, "qwen4_cp_bf16_2d"))
+
+            # M=3 (k_draft=2, default) & optional M=4 (k_draft=3) MTP verify + Layer-40 MTP graphs
+            if self.enable_mtp:
+                self.ple_m3_model = sess.load(_build_ple_graph(M=3))
+                self.gdn_m3_model = sess.load(_build_gdn_layer_graph(M=3, verify_snapshots=True))
+                self.attn_m3_model = sess.load(_build_attn_layer_graph(M=3))
+                self.super_m3_model = sess.load(_build_superblock_graph(M=3, verify_snapshots=True))
+                self.head_m3_model = sess.load(_build_head_graph(M=3))
+
+                if self.enable_m4:
+                    self.ple_m4_model = sess.load(_build_ple_graph(M=4))
+                    self.gdn_m4_model = sess.load(_build_gdn_layer_graph(M=4, verify_snapshots=True))
+                    self.attn_m4_model = sess.load(_build_attn_layer_graph(M=4))
+                    self.super_m4_model = sess.load(_build_superblock_graph(M=4, verify_snapshots=True))
+                    self.head_m4_model = sess.load(_build_head_graph(M=4))
+
+                self.mtp_draft_model = sess.load(_build_mtp_graph(emit_logits=True))
+                self.mtp_kv_model = sess.load(_build_mtp_graph(emit_logits=False))
+                self.mtp_kv_m16_model = sess.load(_build_mtp_kv_prefill_graph(M=self.prefill_chunk))
+                self.mtp_kv_m128_model = sess.load(_build_mtp_kv_prefill_graph(M=self.prefill_wmma_chunk))
+
+            if self.has_vision:
+                assert self.mmproj_path is not None
+                self.attn_mrope_m1_model = sess.load(_build_attn_layer_graph(M=1, mrope=True))
+                self.attn_mrope_mp_model = sess.load(_build_attn_layer_graph(M=self.prefill_chunk, mrope=True))
+                if self.enable_mtp:
+                    self.mtp_kv_mrope_m1_model = sess.load(_build_mtp_graph(emit_logits=False, mrope=True))
+                    self.mtp_kv_mrope_m16_model = sess.load(_build_mtp_kv_prefill_graph(M=self.prefill_chunk, mrope=True))
+                self.vision = Qwen4VisionEncoder(self.mmproj_path, self.dev, sess)
+
         tc = time.perf_counter()
-        # M=1 single-token decode graphs + fused 4-layer super-block (4x fewer host calls!)
-        self.ple_model = self.sess.load(_build_ple_graph(M=1))
-        self.gdn_model = self.sess.load(_build_gdn_layer_graph(M=1, verify_snapshots=False))
-        self.attn_model = self.sess.load(_build_attn_layer_graph(M=1))
-        self.super_m1_model = self.sess.load(_build_superblock_graph(M=1, verify_snapshots=False))
-        self.head_model = self.sess.load(_build_head_graph(M=1))
+        if mef_cache_dir is not None and str(mef_cache_dir).strip():
+            root_dir = Path(mef_cache_dir).expanduser().resolve()
+            fp = _compute_mef_fingerprint(
+                self.dev, self.enable_mtp, self.enable_m4, self.prefill_chunk, self.prefill_wmma_chunk,
+                has_vision=self.has_vision,
+            )
+            cache_dir = root_dir / fp
+            manifest = cache_dir / "manifest.json"
+            if manifest.is_file():
+                print(f"[Qwen4MAX] Loading precompiled MEFs from {cache_dir} (MTP={self.enable_mtp})...", flush=True)
+                try:
+                    self.sess = InferenceSession(devices=[self.dev], precompiled_mefs=cache_dir)
+                    _compile_all(self.sess)
+                    self.mef_cache_hit = True
+                except Exception as exc:
+                    print(f"[Qwen4MAX] Warning: MEF cache load failed ({exc}); recompiling & refreshing cache...", flush=True)
+                    shutil.rmtree(cache_dir, ignore_errors=True)
+            if not self.mef_cache_hit:
+                tmp_dir = root_dir / f".tmp-{fp}-{os.getpid()}"
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+                print(f"[Qwen4MAX] Compiling & exporting MEFs to {cache_dir} (MTP={self.enable_mtp})...", flush=True)
+                try:
+                    self.sess = InferenceSession(devices=[self.dev], export_mefs=tmp_dir)
+                    _compile_all(self.sess)
+                    shutil.rmtree(cache_dir, ignore_errors=True)
+                    tmp_dir.replace(cache_dir)
+                except Exception:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    raise
+        else:
+            print(f"[Qwen4MAX] Compiling symbolic-capacity MAX + Mojo graphs (MTP={self.enable_mtp})...", flush=True)
+            self.sess = InferenceSession(devices=[self.dev])
+            _compile_all(self.sess)
 
-        # M=16 chunked batched prompt prefill graphs (medium tail)
-        self.prefill_chunk = 16
-        self.ple_mp_model = self.sess.load(_build_ple_graph(M=self.prefill_chunk))
-        self.gdn_mp_model = self.sess.load(_build_gdn_layer_graph(M=self.prefill_chunk, verify_snapshots=False))
-        self.attn_mp_model = self.sess.load(_build_attn_layer_graph(M=self.prefill_chunk))
-
-        # Stage 7/8: M=512 Fused Dequant-WMMA + WY-GDN + WMMA-16 MoE + QSA Sparse prefill graphs!
-        self.prefill_wmma_chunk = 512
-        self.ple_wmma_model = self.sess.load(_build_ple_graph(M=self.prefill_wmma_chunk))
-        self.gdn_wmma_model = self.sess.load(_build_gdn_wmma_prefill_graph(M=self.prefill_wmma_chunk))
-        self.attn_wmma_model = self.sess.load(_build_attn_wmma_prefill_graph(M=self.prefill_wmma_chunk))
-        self._gdn_conv_scratch = Buffer.from_numpy(
-            np.zeros((self.prefill_wmma_chunk, GDN_CONV_C), dtype=np.float32)
-        ).to(self.dev)
-
-        # Tiny GPU-to-GPU prefix copy graphs for zero-recompile dynamic paged KV growth!
-        self._cp_i8_3d = self.sess.load(_build_copy_prefix_graph("qwen4_copy_prefix_i8", DType.int8, 3, "qwen4_cp_i8_3d"))
-        self._cp_i8_2d = self.sess.load(_build_copy_prefix_graph("qwen4_copy_prefix_i8", DType.int8, 2, "qwen4_cp_i8_2d"))
-        self._cp_bf16_3d = self.sess.load(_build_copy_prefix_graph("qwen4_copy_prefix_bf16", DType.bfloat16, 3, "qwen4_cp_bf16_3d"))
-        self._cp_bf16_2d = self.sess.load(_build_copy_prefix_graph("qwen4_copy_prefix_bf16", DType.bfloat16, 2, "qwen4_cp_bf16_2d"))
-
-        # M=3 (k_draft=2, default) & optional M=4 (k_draft=3) MTP verify + Layer-40 MTP graphs
-        if self.enable_mtp:
-            self.ple_m3_model = self.sess.load(_build_ple_graph(M=3))
-            self.gdn_m3_model = self.sess.load(_build_gdn_layer_graph(M=3, verify_snapshots=True))
-            self.attn_m3_model = self.sess.load(_build_attn_layer_graph(M=3))
-            self.super_m3_model = self.sess.load(_build_superblock_graph(M=3, verify_snapshots=True))
-            self.head_m3_model = self.sess.load(_build_head_graph(M=3))
-
-            if self.enable_m4:
-                self.ple_m4_model = self.sess.load(_build_ple_graph(M=4))
-                self.gdn_m4_model = self.sess.load(_build_gdn_layer_graph(M=4, verify_snapshots=True))
-                self.attn_m4_model = self.sess.load(_build_attn_layer_graph(M=4))
-                self.super_m4_model = self.sess.load(_build_superblock_graph(M=4, verify_snapshots=True))
-                self.head_m4_model = self.sess.load(_build_head_graph(M=4))
-
-            self.mtp_draft_model = self.sess.load(_build_mtp_graph(emit_logits=True))
-            self.mtp_kv_model = self.sess.load(_build_mtp_graph(emit_logits=False))
-            self.mtp_kv_m16_model = self.sess.load(_build_mtp_kv_prefill_graph(M=self.prefill_chunk))
-            self.mtp_kv_m128_model = self.sess.load(_build_mtp_kv_prefill_graph(M=self.prefill_wmma_chunk))
-        print(f"[Qwen4MAX] Graphs compiled in {time.perf_counter()-tc:.2f}s!", flush=True)
+        self.graph_compile_s = time.perf_counter() - tc
+        print(f"[Qwen4MAX] Graphs {'reloaded' if self.mef_cache_hit else 'compiled'} in {self.graph_compile_s:.2f}s!", flush=True)
 
         # Zero RoPE tables! Lightweight position scalar cache (4 bytes each, grows on demand).
         self._pos_cache: dict[int, Buffer] = {
             p: Buffer.from_numpy(np.array([p], dtype=np.int32)).to(self.dev) for p in range(4096)
         }
+        self._pos2_cache: dict[tuple[int, int], Buffer] = {}
         self._offs_m1 = Buffer.from_numpy(np.arange(TOP_K + 1, dtype=np.uint32)).to(self.dev)
         self._offs_m3 = Buffer.from_numpy(np.arange(3 * TOP_K + 1, dtype=np.uint32)).to(self.dev)
         self._offs_m4 = Buffer.from_numpy(np.arange(4 * TOP_K + 1, dtype=np.uint32)).to(self.dev)
@@ -1271,19 +1507,37 @@ class Qwen4MAXDecoder:
         if self.enable_mtp:
             self._load_mtp_weights()
         print(f"[Qwen4MAX] All weights loaded in {time.perf_counter()-tw:.2f}s (free_mem={self.dev.stats['free_memory']/1e9:.1f} GB)!", flush=True)
-        self._alloc_kv_buffers(self.initial_kv_cap)
-        self.reset_state()
+        self._init_shared_scratch()
+        self.bind_slot(0)
         # Warm PLE OS page cache AFTER GPU GTT allocations so amdgpu ttm does not evict it!
         if warm_ple:
-            self.loader.warm_ple_cache()
-        print(f"[Qwen4MAX] Ready! Total startup {time.perf_counter()-t0:.2f}s (kv_cap={self.kv_cap:,}, free_mem={self.dev.stats['free_memory']/1e9:.1f} GB).", flush=True)
+            if warm_ple_async:
+                import threading
+                threading.Thread(target=self.loader.warm_ple_cache, daemon=True, name="warm-ple").start()
+            else:
+                self.loader.warm_ple_cache()
+        print(
+            f"[Qwen4MAX] Ready! Total startup {time.perf_counter()-t0:.2f}s "
+            f"(slots={self.num_slots}, kv_cap={self.kv_cap:,}, free_mem={self.dev.stats['free_memory']/1e9:.1f} GB).",
+            flush=True,
+        )
 
-    def _pos_buf(self, p: int) -> Buffer:
-        b = self._pos_cache.get(p)
+    def _pos_buf(self, p: int, delta: int | None = None) -> Buffer:
+        if delta is None:
+            delta = self.pos_delta
+        if delta == 0:
+            b = self._pos_cache.get(p)
+            if b is None:
+                b = Buffer.from_numpy(np.array([p], dtype=np.int32)).to(self.dev)
+                if len(self._pos_cache) < 16384:
+                    self._pos_cache[p] = b
+            return b
+        key = (p, int(delta))
+        b = self._pos2_cache.get(key)
         if b is None:
-            b = Buffer.from_numpy(np.array([p], dtype=np.int32)).to(self.dev)
-            if len(self._pos_cache) < 16384:
-                self._pos_cache[p] = b
+            b = Buffer.from_numpy(np.array([p, int(delta)], dtype=np.int32)).to(self.dev)
+            if len(self._pos2_cache) < 8192:
+                self._pos2_cache[key] = b
         return b
 
     def _to_bf16(self, arr_f32: np.ndarray) -> Buffer:
@@ -1551,14 +1805,37 @@ class Qwen4MAXDecoder:
         self.mtp_draft_weights = self.mtp_base_weights + [hh_norm, hh_d_q, hh_d_s, hh_up, self.lm_head_q6k]
         print(f"[Qwen4MAX] Loaded Layer-40 MTP + QSA Indexer weights (free_mem={self.dev.stats['free_memory']/1e9:.1f} GB)!", flush=True)
 
+    def _init_shared_scratch(self) -> None:
+        pcap = self.initial_kv_cap // 4
+        self._score_scratches: dict[int, Buffer] = {
+            pcap: Buffer.from_numpy(np.zeros((64, pcap), dtype=np.float32)).to(self.dev)
+        }
+        self._sel_scratch = Buffer.from_numpy(np.zeros((64, TOP_POOLS), dtype=np.int32)).to(self.dev)
+        self.gdn_conv_snap0: dict[int, Buffer] = {}
+        self.gdn_conv_snap1: dict[int, Buffer] = {}
+        self.gdn_conv_snap2: dict[int, Buffer] = {}
+        self.gdn_ssm_snap0: dict[int, Buffer] = {}
+        self.gdn_ssm_snap1: dict[int, Buffer] = {}
+        self.gdn_ssm_snap2: dict[int, Buffer] = {}
+        if self.enable_mtp:
+            for il in range(N_LAYERS):
+                if il not in FULL_ATTN_LAYERS:
+                    self.gdn_conv_snap0[il] = Buffer.from_numpy(np.zeros((4, GDN_CONV_C), dtype=np.float32)).to(self.dev)
+                    self.gdn_conv_snap1[il] = Buffer.from_numpy(np.zeros((4, GDN_CONV_C), dtype=np.float32)).to(self.dev)
+                    self.gdn_ssm_snap0[il] = Buffer.from_numpy(np.zeros((GDN_HV, GDN_D, GDN_D), dtype=np.float32)).to(self.dev)
+                    self.gdn_ssm_snap1[il] = Buffer.from_numpy(np.zeros((GDN_HV, GDN_D, GDN_D), dtype=np.float32)).to(self.dev)
+                    if self.enable_m4:
+                        self.gdn_conv_snap2[il] = Buffer.from_numpy(np.zeros((4, GDN_CONV_C), dtype=np.float32)).to(self.dev)
+                        self.gdn_ssm_snap2[il] = Buffer.from_numpy(np.zeros((GDN_HV, GDN_D, GDN_D), dtype=np.float32)).to(self.dev)
+
     def _alloc_kv_buffers(self, cap: int) -> None:
         """Allocate fresh INT8 KV + QSA Indexer Pool buffers at capacity `cap` (multiple of 64)."""
         cap = max(256, ((cap + 63) // 64) * 64)
         pcap = cap // 4
         self.kv_cap = cap
         self.pool_cap = pcap
-        self._score_scratch = Buffer.from_numpy(np.zeros((64, pcap), dtype=np.float32)).to(self.dev)
-        self._sel_scratch = Buffer.from_numpy(np.zeros((64, TOP_POOLS), dtype=np.int32)).to(self.dev)
+        if pcap not in self._score_scratches:
+            self._score_scratches[pcap] = Buffer.from_numpy(np.zeros((64, pcap), dtype=np.float32)).to(self.dev)
 
         def _zeros_bf16(shape: tuple[int, ...]) -> Buffer:
             return Buffer.from_dlpack(np.zeros(shape, dtype=np.uint16)).view(DType.bfloat16, shape).to(self.dev)
@@ -1578,9 +1855,101 @@ class Qwen4MAXDecoder:
         if self.enable_mtp:
             self.mtp_qsa_cache: dict[str, Buffer] = _make_one()
 
+    def _sync_bound_slot(self) -> None:
+        sid = self._bound_slot_id
+        if sid < 0 or sid >= len(self.slots):
+            return
+        s = self.slots[sid]
+        s.kv_cap = self.kv_cap
+        s.pool_cap = self.pool_cap
+        s.qsa_caches = self.qsa_caches
+        s.mtp_qsa_cache = self.mtp_qsa_cache if self.enable_mtp else None
+        s.gdn_conv_states = self.gdn_conv_states
+        s.gdn_ssm_states = self.gdn_ssm_states
+        s.ple_conv_hist = getattr(self, "ple_conv_hist", None)
+        s.pos = self.pos
+        s.pos_delta = self.pos_delta
+        s.mtp_pos = self.mtp_pos
+        s.mtp_pending_h = getattr(self, "mtp_pending_h", None)
+        s.history_tokens = self.history_tokens
+        s.checkpoints = self._checkpoints
+
+    def bind_slot(self, slot_id: int) -> None:
+        """Bind a SlotState to active decoder state handles (lazy-allocates KV on first use)."""
+        if not (0 <= slot_id < self.num_slots):
+            raise ValueError(f"Invalid slot_id={slot_id} for num_slots={self.num_slots}")
+        if self._bound_slot_id == slot_id:
+            self.slots[slot_id].last_used = time.monotonic()
+            return
+        self._sync_bound_slot()
+        self._bound_slot_id = slot_id
+        s = self.slots[slot_id]
+        s.last_used = time.monotonic()
+        if s.kv_cap == 0:
+            self._alloc_kv_buffers(self.initial_kv_cap)
+            self.reset_state(shrink_kv=False)
+            self._sync_bound_slot()
+        else:
+            self.kv_cap = s.kv_cap
+            self.pool_cap = s.pool_cap
+            self.qsa_caches = s.qsa_caches
+            if self.enable_mtp and s.mtp_qsa_cache is not None:
+                self.mtp_qsa_cache = s.mtp_qsa_cache
+            self.gdn_conv_states = s.gdn_conv_states
+            self.gdn_ssm_states = s.gdn_ssm_states
+            assert s.ple_conv_hist is not None
+            self.ple_conv_hist = s.ple_conv_hist
+            self.pos = s.pos
+            self.pos_delta = s.pos_delta
+            self.mtp_pos = s.mtp_pos
+            if s.mtp_pending_h is not None:
+                self.mtp_pending_h = s.mtp_pending_h
+            self.history_tokens = s.history_tokens
+            self._checkpoints = s.checkpoints
+
+    def acquire_slot(self, prompt_ids: list[int] | None = None, has_images: bool = False) -> int:
+        """Select & bind best idle slot via prefix affinity or LRU; marks it in_use."""
+        self._sync_bound_slot()
+        slot_id, matched_len = select_slot_candidate(self.slots, prompt_ids=prompt_ids, has_images=has_images)
+        s = self.slots[slot_id]
+        s.in_use = True
+        s.last_used = time.monotonic()
+        self.bind_slot(slot_id)
+        if matched_len == 0 and self.kv_cap > 65536:
+            self.reset_state(shrink_kv=True)
+        self.slots[slot_id].has_images = bool(has_images)
+        self._sync_bound_slot()
+        return slot_id
+
+    def release_slot(self, slot_id: int) -> None:
+        self._sync_bound_slot()
+        if 0 <= slot_id < len(self.slots):
+            self.slots[slot_id].in_use = False
+            self.slots[slot_id].last_used = time.monotonic()
+
+    def slot_stats(self) -> list[dict[str, Any]]:
+        self._sync_bound_slot()
+        return [
+            {
+                "slot_id": s.slot_id,
+                "in_use": s.in_use,
+                "allocated": s.kv_cap > 0,
+                "kv_cap": s.kv_cap,
+                "pos": s.pos,
+                "pos_delta": s.pos_delta,
+                "has_images": s.has_images,
+                "checkpoints": len(s.checkpoints),
+                "history_len": len(s.history_tokens),
+            }
+            for s in self.slots
+        ]
+
     def _qsa_args(self, il: int | None) -> list[Buffer]:
         c = self.mtp_qsa_cache if il is None else self.qsa_caches[il]
-        return [c["kq"], c["ks"], c["vq"], c["vs"], c["tail"], c["pq"], c["ps"], self._score_scratch, self._sel_scratch]
+        return [
+            c["kq"], c["ks"], c["vq"], c["vs"], c["tail"], c["pq"], c["ps"],
+            self._score_scratches[self.pool_cap], self._sel_scratch,
+        ]
 
     def _ensure_kv_capacity(self, needed_tokens: int) -> None:
         """Dynamically grow INT8 KV + QSA Indexer Pool on GPU (4K->16K->64K->256K->512K->1M, 0 recompile!)."""
@@ -1621,30 +1990,27 @@ class Qwen4MAXDecoder:
             self.qsa_caches[il] = _grow_one(self.qsa_caches[il])
         if self.enable_mtp:
             self.mtp_qsa_cache = _grow_one(self.mtp_qsa_cache)
-        self._score_scratch = Buffer.from_numpy(np.zeros((64, new_pcap), dtype=np.float32)).to(self.dev)
+        if new_pcap not in self._score_scratches:
+            self._score_scratches[new_pcap] = Buffer.from_numpy(np.zeros((64, new_pcap), dtype=np.float32)).to(self.dev)
         self.kv_cap = new_cap
         self.pool_cap = new_pcap
+        self._sync_bound_slot()
         self.dev.synchronize()
         print(
-            f"[Qwen4MAX] Grew paged INT8 KV cache -> {new_cap:,} tokens "
+            f"[Qwen4MAX] Grew slot {self._bound_slot_id} paged INT8 KV cache -> {new_cap:,} tokens "
             f"in {(time.perf_counter()-t0)*1e3:.1f} ms (free_mem={self.dev.stats['free_memory']/1e9:.1f} GB)!",
             flush=True,
         )
 
     def reset_state(self, shrink_kv: bool = False) -> None:
-        """Reset recurrent states (< 10 ms!). Keeps allocated KV capacity unless shrink_kv=True."""
+        """Reset active slot's recurrent states (< 10 ms!). Keeps allocated KV capacity unless shrink_kv=True."""
         self.pos = 0
-        self.history_tokens: list[int] = []
-        self._checkpoints.clear()
+        self.pos_delta = 0
+        self.history_tokens = []
+        self._checkpoints = []
         self.ple_conv_hist = Buffer.from_numpy(np.zeros((9, HC_DIM), dtype=np.float32)).to(self.dev)
-        self.gdn_conv_states: dict[int, Buffer] = {}
-        self.gdn_ssm_states: dict[int, Buffer] = {}
-        self.gdn_conv_snap0: dict[int, Buffer] = {}
-        self.gdn_conv_snap1: dict[int, Buffer] = {}
-        self.gdn_conv_snap2: dict[int, Buffer] = {}
-        self.gdn_ssm_snap0: dict[int, Buffer] = {}
-        self.gdn_ssm_snap1: dict[int, Buffer] = {}
-        self.gdn_ssm_snap2: dict[int, Buffer] = {}
+        self.gdn_conv_states = {}
+        self.gdn_ssm_states = {}
 
         if shrink_kv and self.kv_cap != self.initial_kv_cap:
             self._alloc_kv_buffers(self.initial_kv_cap)
@@ -1658,18 +2024,13 @@ class Qwen4MAXDecoder:
             if il not in FULL_ATTN_LAYERS:
                 self.gdn_conv_states[il] = Buffer.from_numpy(np.zeros((4, GDN_CONV_C), dtype=np.float32)).to(self.dev)
                 self.gdn_ssm_states[il] = Buffer.from_numpy(np.zeros((GDN_HV, GDN_D, GDN_D), dtype=np.float32)).to(self.dev)
-                if self.enable_mtp:
-                    self.gdn_conv_snap0[il] = Buffer.from_numpy(np.zeros((4, GDN_CONV_C), dtype=np.float32)).to(self.dev)
-                    self.gdn_conv_snap1[il] = Buffer.from_numpy(np.zeros((4, GDN_CONV_C), dtype=np.float32)).to(self.dev)
-                    self.gdn_ssm_snap0[il] = Buffer.from_numpy(np.zeros((GDN_HV, GDN_D, GDN_D), dtype=np.float32)).to(self.dev)
-                    self.gdn_ssm_snap1[il] = Buffer.from_numpy(np.zeros((GDN_HV, GDN_D, GDN_D), dtype=np.float32)).to(self.dev)
-                    if self.enable_m4:
-                        self.gdn_conv_snap2[il] = Buffer.from_numpy(np.zeros((4, GDN_CONV_C), dtype=np.float32)).to(self.dev)
-                        self.gdn_ssm_snap2[il] = Buffer.from_numpy(np.zeros((GDN_HV, GDN_D, GDN_D), dtype=np.float32)).to(self.dev)
 
         if self.enable_mtp:
-            self.mtp_pending_h: Buffer = self._zero_streams
+            self.mtp_pending_h = self._zero_streams
             self.mtp_pos = 0
+        if 0 <= self._bound_slot_id < len(self.slots):
+            self.slots[self._bound_slot_id].has_images = False
+            self._sync_bound_slot()
 
     def save_checkpoint(self) -> dict[str, Any]:
         """Snapshot ONLY the ~64 MB recurrent states (GDN + PLE + 8-row indexer tails) to CPU RAM!
@@ -1677,6 +2038,7 @@ class Qwen4MAXDecoder:
         """
         cp: dict[str, Any] = {
             "pos": self.pos,
+            "pos_delta": self.pos_delta,
             "tokens": list(self.history_tokens),
             "ple_conv_hist": np.from_dlpack(self.ple_conv_hist.to(self.cpu_dev)).copy(),
             "gdn_conv": {il: np.from_dlpack(b.to(self.cpu_dev)).copy() for il, b in self.gdn_conv_states.items()},
@@ -1694,6 +2056,7 @@ class Qwen4MAXDecoder:
     def restore_checkpoint(self, cp: dict[str, Any]) -> None:
         """Restore a ~64 MB recurrent checkpoint back to GPU (~15 ms). KV/pool slots 0..pos-1 stay intact!"""
         self.pos = int(cp["pos"])
+        self.pos_delta = int(cp.get("pos_delta", 0))
         self.history_tokens = list(cp["tokens"])
         self.ple_conv_hist = Buffer.from_numpy(cp["ple_conv_hist"]).to(self.dev)
         for il, arr in cp["gdn_conv"].items():
@@ -1706,6 +2069,143 @@ class Qwen4MAXDecoder:
             self.mtp_pos = int(cp["mtp_pos"])
             self.mtp_pending_h = Buffer.from_dlpack(cp["mtp_pending_h"]).view(DType.bfloat16, (1, HC, H)).to(self.dev)
             self.mtp_qsa_cache["tail"] = Buffer.from_numpy(cp["mtp_idx_tail"]).to(self.dev)
+        self._sync_bound_slot()
+
+    def save_snapshot_to_disk(self, path: str | Path, slot_id: int | None = None) -> dict[str, Any]:
+        """Save active (or requested) slot's live KV + GDN + PLE state [0..pos) to compact .npz on disk."""
+        if slot_id is not None:
+            self.bind_slot(int(slot_id))
+        else:
+            self._sync_bound_slot()
+        self.dev.synchronize()
+
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        pos = int(self.pos)
+        pcap = pos // 4
+        arrays: dict[str, np.ndarray] = {
+            "pos": np.array([pos], dtype=np.int32),
+            "pos_delta": np.array([self.pos_delta], dtype=np.int32),
+            "mtp_pos": np.array([self.mtp_pos], dtype=np.int32),
+            "has_images": np.array([1 if self.slots[self._bound_slot_id].has_images else 0], dtype=np.int8),
+            "enable_mtp": np.array([1 if self.enable_mtp else 0], dtype=np.int8),
+            "history_tokens": np.asarray(self.history_tokens, dtype=np.int64),
+            "ple_conv_hist": np.from_dlpack(self.ple_conv_hist.to(self.cpu_dev)).copy(),
+        }
+        for il in range(N_LAYERS):
+            if il not in FULL_ATTN_LAYERS:
+                arrays[f"gdn_conv_{il}"] = np.from_dlpack(self.gdn_conv_states[il].to(self.cpu_dev)).copy()
+                arrays[f"gdn_ssm_{il}"] = np.from_dlpack(self.gdn_ssm_states[il].to(self.cpu_dev)).copy()
+            else:
+                c = self.qsa_caches[il]
+                arrays[f"qsa_{il}_kq"] = np.from_dlpack(c["kq"].to(self.cpu_dev))[:pos].copy()
+                arrays[f"qsa_{il}_ks"] = np.from_dlpack(c["ks"].view(DType.uint16, (self.kv_cap, ATTN_HKV, ATTN_D // 32)).to(self.cpu_dev))[:pos].copy()
+                arrays[f"qsa_{il}_vq"] = np.from_dlpack(c["vq"].to(self.cpu_dev))[:pos].copy()
+                arrays[f"qsa_{il}_vs"] = np.from_dlpack(c["vs"].view(DType.uint16, (self.kv_cap, ATTN_HKV, ATTN_D // 32)).to(self.cpu_dev))[:pos].copy()
+                arrays[f"qsa_{il}_tail"] = np.from_dlpack(c["tail"].to(self.cpu_dev)).copy()
+                arrays[f"qsa_{il}_pq"] = np.from_dlpack(c["pq"].to(self.cpu_dev))[:pcap].copy()
+                arrays[f"qsa_{il}_ps"] = np.from_dlpack(c["ps"].view(DType.uint16, (self.pool_cap, IDX_DIM // 32)).to(self.cpu_dev))[:pcap].copy()
+        if self.enable_mtp:
+            c = self.mtp_qsa_cache
+            arrays["mtp_pending_h"] = np.from_dlpack(self.mtp_pending_h.view(DType.uint16, (1, HC, H)).to(self.cpu_dev)).copy()
+            arrays["mtp_kq"] = np.from_dlpack(c["kq"].to(self.cpu_dev))[:pos].copy()
+            arrays["mtp_ks"] = np.from_dlpack(c["ks"].view(DType.uint16, (self.kv_cap, ATTN_HKV, ATTN_D // 32)).to(self.cpu_dev))[:pos].copy()
+            arrays["mtp_vq"] = np.from_dlpack(c["vq"].to(self.cpu_dev))[:pos].copy()
+            arrays["mtp_vs"] = np.from_dlpack(c["vs"].view(DType.uint16, (self.kv_cap, ATTN_HKV, ATTN_D // 32)).to(self.cpu_dev))[:pos].copy()
+            arrays["mtp_tail"] = np.from_dlpack(c["tail"].to(self.cpu_dev)).copy()
+            arrays["mtp_pq"] = np.from_dlpack(c["pq"].to(self.cpu_dev))[:pcap].copy()
+            arrays["mtp_ps"] = np.from_dlpack(c["ps"].view(DType.uint16, (self.pool_cap, IDX_DIM // 32)).to(self.cpu_dev))[:pcap].copy()
+
+        tmp = p.with_name(f".tmp-{p.name}-{os.getpid()}.npz")
+        try:
+            np.savez(tmp, **arrays)
+            tmp.replace(p)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        return {"slot": self._bound_slot_id, "pos": pos, "bytes": p.stat().st_size}
+
+    def load_snapshot_from_disk(self, path: str | Path, slot_id: int | None = None) -> dict[str, Any]:
+        """Restore a compact .npz KV + GDN + PLE snapshot from disk into a slot."""
+        if slot_id is not None:
+            self.bind_slot(int(slot_id))
+        self.reset_state(shrink_kv=False)
+
+        with np.load(Path(path), allow_pickle=False) as data:
+            pos = int(data["pos"][0])
+            self._ensure_kv_capacity(max(1, pos + 8))
+            cap = self.kv_cap
+            pcap_dst = self.pool_cap
+            pcap_src = pos // 4
+
+            self.pos = pos
+            self.pos_delta = int(data["pos_delta"][0])
+            self.history_tokens = [int(t) for t in data["history_tokens"].tolist()]
+            self.slots[self._bound_slot_id].has_images = bool(int(data["has_images"][0]))
+            self.ple_conv_hist = Buffer.from_numpy(np.ascontiguousarray(data["ple_conv_hist"])).to(self.dev)
+
+            def _load_qsa(dst: dict[str, Buffer], prefix: str) -> None:
+                kq = np.zeros((cap, ATTN_HKV, ATTN_D), dtype=np.int8)
+                ks = np.zeros((cap, ATTN_HKV, ATTN_D // 32), dtype=np.uint16)
+                vq = np.zeros((cap, ATTN_HKV, ATTN_D), dtype=np.int8)
+                vs = np.zeros((cap, ATTN_HKV, ATTN_D // 32), dtype=np.uint16)
+                pq = np.zeros((pcap_dst, IDX_DIM), dtype=np.int8)
+                ps = np.zeros((pcap_dst, IDX_DIM // 32), dtype=np.uint16)
+                if pos > 0:
+                    kq[:pos] = data[f"{prefix}_kq"][:pos]
+                    ks[:pos] = data[f"{prefix}_ks"][:pos]
+                    vq[:pos] = data[f"{prefix}_vq"][:pos]
+                    vs[:pos] = data[f"{prefix}_vs"][:pos]
+                if pcap_src > 0:
+                    pq[:pcap_src] = data[f"{prefix}_pq"][:pcap_src]
+                    ps[:pcap_src] = data[f"{prefix}_ps"][:pcap_src]
+                dst["kq"] = Buffer.from_numpy(kq).to(self.dev)
+                dst["ks"] = Buffer.from_dlpack(ks).view(DType.bfloat16, ks.shape).to(self.dev)
+                dst["vq"] = Buffer.from_numpy(vq).to(self.dev)
+                dst["vs"] = Buffer.from_dlpack(vs).view(DType.bfloat16, vs.shape).to(self.dev)
+                dst["pq"] = Buffer.from_numpy(pq).to(self.dev)
+                dst["ps"] = Buffer.from_dlpack(ps).view(DType.bfloat16, ps.shape).to(self.dev)
+                dst["tail"] = Buffer.from_numpy(np.ascontiguousarray(data[f"{prefix}_tail"])).to(self.dev)
+
+            for il in range(N_LAYERS):
+                if il not in FULL_ATTN_LAYERS:
+                    self.gdn_conv_states[il] = Buffer.from_numpy(np.ascontiguousarray(data[f"gdn_conv_{il}"])).to(self.dev)
+                    self.gdn_ssm_states[il] = Buffer.from_numpy(np.ascontiguousarray(data[f"gdn_ssm_{il}"])).to(self.dev)
+                else:
+                    _load_qsa(self.qsa_caches[il], f"qsa_{il}")
+
+            if self.enable_mtp and "mtp_pos" in data:
+                self.mtp_pos = int(data["mtp_pos"][0])
+                self.mtp_pending_h = Buffer.from_dlpack(np.ascontiguousarray(data["mtp_pending_h"])).view(
+                    DType.bfloat16, (1, HC, H)
+                ).to(self.dev)
+                _load_qsa(self.mtp_qsa_cache, "mtp")
+
+        self._sync_bound_slot()
+        self.dev.synchronize()
+        return {"slot": self._bound_slot_id, "pos": self.pos, "pos_delta": self.pos_delta, "kv_cap": self.kv_cap}
+
+    def unload(self) -> None:
+        """Release all GPU weights, vision encoder, slot caches, and scratch buffers."""
+        self.dev.synchronize()
+        self.slots = [SlotState(slot_id=i) for i in range(self.num_slots)]
+        self._bound_slot_id = -1
+        for attr in (
+            "qsa_caches", "mtp_qsa_cache", "gdn_conv_states", "gdn_ssm_states", "ple_conv_hist",
+            "mtp_pending_h", "_checkpoints", "_score_scratches", "_sel_scratch", "_gdn_conv_scratch",
+            "gdn_conv_snap0", "gdn_conv_snap1", "gdn_conv_snap2",
+            "gdn_ssm_snap0", "gdn_ssm_snap1", "gdn_ssm_snap2",
+            "_pos_cache", "_pos2_cache", "_offs_m1", "_offs_m3", "_offs_m4", "_offs_mp", "_zero_streams",
+            "layer_weights", "layer_weights_m3", "layer_weights_m4", "layer_weights_mp", "layer_weights_wmma",
+            "super_weights_m1", "super_weights_m3", "super_weights_m4",
+            "ple_weights", "head_weights", "lm_head_q6k",
+            "mtp_kv_prefill_weights", "mtp_base_weights", "mtp_draft_weights",
+            "vision", "sess",
+        ):
+            if hasattr(self, attr):
+                setattr(self, attr, None)
+        import gc
+        gc.collect()
 
     def _run_trunk_m1(self, token_id: int) -> tuple[Buffer, Buffer]:
         """Run 40-layer trunk for 1 token -> returns (streams [1,4,2048], tok_embd [1,2048])."""
@@ -1829,6 +2329,7 @@ class Qwen4MAXDecoder:
         sync_mtp: bool = True,
         use_wmma: bool = True,
         emit_logits: bool = True,
+        yield_hook: Callable[[], None] | None = None,
     ) -> np.ndarray | None:
         """Fast hybrid prompt prefill (M=512 WMMA -> M=16 -> M=1 tail) -> logits [VOCAB] for last token!"""
         assert len(token_ids) >= 1
@@ -1844,9 +2345,15 @@ class Qwen4MAXDecoder:
                 while idx + W <= n:
                     last_streams, _ = self._run_trunk_wmma(token_ids[idx : idx + W])
                     idx += W
+                    if yield_hook is not None and idx < n:
+                        yield_hook()
+            mp_chunks = 0
             while idx + C <= n:
                 last_streams, _ = self._run_trunk_mp(token_ids[idx : idx + C])
                 idx += C
+                mp_chunks += 1
+                if yield_hook is not None and mp_chunks % 4 == 0 and idx < n:
+                    yield_hook()
             while idx < n:
                 last_streams, _ = self._run_trunk_m1(token_ids[idx])
                 idx += 1
@@ -1868,7 +2375,10 @@ class Qwen4MAXDecoder:
                 streams_w, e_tok_w = self._run_trunk_wmma(chunk)
                 last_streams = self._run_mtp_kv_batch(streams_w, e_tok_w, p_start, W)
                 idx += W
+                if yield_hook is not None and idx < n:
+                    yield_hook()
 
+        mp_chunks = 0
         while idx + C <= n:
             chunk = token_ids[idx : idx + C]
             p_start = self.pos
@@ -1890,6 +2400,9 @@ class Qwen4MAXDecoder:
                 self.mtp_pos = p_start + C
                 last_streams = self.mtp_pending_h
             idx += C
+            mp_chunks += 1
+            if yield_hook is not None and mp_chunks % 4 == 0 and idx < n:
+                yield_hook()
 
         while idx < n:
             p_k = self.pos
@@ -1909,6 +2422,135 @@ class Qwen4MAXDecoder:
         (logits_b,) = self.head_model.execute(last_streams, *self.head_weights)
         return np.from_dlpack(logits_b.to(self.cpu_dev))[0].copy()
 
+    def prefill_multimodal(
+        self,
+        token_ids: list[int],
+        image_embeddings: list[np.ndarray],
+        image_grids: list[tuple[int, int, int]],
+        image_pad_id: int = IMAGE_PAD_ID,
+        sync_mtp: bool = True,
+        emit_logits: bool = True,
+        yield_hook: Callable[[], None] | None = None,
+    ) -> np.ndarray | None:
+        """Multimodal prompt prefill with ViT patch embeddings + 3D IMRoPE coordinates!"""
+        assert self.has_vision, "Decoder initialized without mmproj_path (vision disabled)"
+        n = len(token_ids)
+        assert n >= 1
+        self.reset_state(shrink_kv=False)
+        self._ensure_kv_capacity(n + 8)
+
+        e_tok = self.loader.lookup_token_embd(token_ids).copy()
+        img_idx = 0
+        i = 0
+        while i < n:
+            if token_ids[i] == image_pad_id:
+                span_start = i
+                while i < n and token_ids[i] == image_pad_id:
+                    i += 1
+                emb = np.asarray(image_embeddings[img_idx], dtype=np.float32)
+                assert emb.shape == (i - span_start, H), f"Image emb shape {emb.shape} mismatch for span {i - span_start}"
+                e_tok[span_start:i] = emb
+                img_idx += 1
+            else:
+                i += 1
+        assert img_idx == len(image_embeddings), f"Used {img_idx} embeddings of {len(image_embeddings)}"
+
+        e_ple = self.loader.lookup_ple_embd(token_ids, prev_tokens=[])
+        pos_thw, pos_delta = compute_mrope_positions(token_ids, image_grids, image_pad_id=image_pad_id, start_pos=0)
+        self.history_tokens.extend(int(t) for t in token_ids)
+
+        C = self.prefill_chunk
+        idx = 0
+        last_streams: Buffer | None = None
+        do_mtp = self.enable_mtp and sync_mtp
+
+        while idx + C <= n:
+            p_start = idx
+            e_tok_c = e_tok[idx : idx + C]
+            e_ple_c = e_ple[idx : idx + C]
+            thw_c = Buffer.from_numpy(np.ascontiguousarray(pos_thw[idx : idx + C])).to(self.dev)
+            pos_b = self._pos_buf(p_start, delta=0)
+
+            streams_c = self._to_bf16(np.broadcast_to(e_tok_c[:, None, :], (C, HC, H)).copy())
+            ple_b = self._to_bf16(e_ple_c)
+            for il in range(N_LAYERS):
+                if il == PLE_LAYER:
+                    streams_c, self.ple_conv_hist = self.ple_mp_model.execute(
+                        streams_c, ple_b, self.ple_conv_hist, *self.ple_weights
+                    )
+                if il in FULL_ATTN_LAYERS:
+                    (streams_c,) = self.attn_mrope_mp_model.execute(
+                        streams_c, *self._qsa_args(il), pos_b, thw_c, *self.layer_weights_mp[il]
+                    )
+                else:
+                    (streams_c,) = self.gdn_mp_model.execute(
+                        streams_c, self.gdn_conv_states[il], self.gdn_ssm_states[il], *self.layer_weights_mp[il]
+                    )
+            self.pos = p_start + C
+            if do_mtp:
+                s_u16 = np.from_dlpack(streams_c.view(DType.uint16, (C, HC, H)).to(self.cpu_dev)).copy()
+                prev_u16 = np.from_dlpack(self.mtp_pending_h.view(DType.uint16, (1, HC, H)).to(self.cpu_dev)).copy()
+                h_batch = Buffer.from_dlpack(np.ascontiguousarray(np.concatenate([prev_u16, s_u16[:-1]], axis=0))).view(
+                    DType.bfloat16, (C, HC, H)
+                ).to(self.dev)
+                self.mtp_kv_mrope_m16_model.execute(
+                    self._to_bf16(e_tok_c), h_batch, *self._qsa_args(None), pos_b, thw_c, *self.mtp_kv_prefill_weights
+                )
+                self.mtp_pending_h = Buffer.from_dlpack(np.ascontiguousarray(s_u16[C - 1 : C])).view(
+                    DType.bfloat16, (1, HC, H)
+                ).to(self.dev)
+                self.mtp_pos = self.pos
+            last_streams = streams_c
+            idx += C
+            if yield_hook is not None and (idx // C) % 4 == 0 and idx < n:
+                yield_hook()
+
+        while idx < n:
+            e_tok_1 = e_tok[idx : idx + 1]
+            e_ple_1 = e_ple[idx : idx + 1]
+            thw_1 = Buffer.from_numpy(np.ascontiguousarray(pos_thw[idx : idx + 1])).to(self.dev)
+            delta_tail = (int(pos_thw[idx - 3, 0]) - (idx - 3)) if (idx & 3) == 3 and idx >= 3 else 0
+            pos_b = self._pos_buf(idx, delta=delta_tail)
+
+            streams_1 = self._to_bf16(np.broadcast_to(e_tok_1[:, None, :], (1, HC, H)).copy())
+            ple_b = self._to_bf16(e_ple_1)
+            for il in range(N_LAYERS):
+                if il == PLE_LAYER:
+                    streams_1, self.ple_conv_hist = self.ple_model.execute(
+                        streams_1, ple_b, self.ple_conv_hist, *self.ple_weights
+                    )
+                if il in FULL_ATTN_LAYERS:
+                    (streams_1,) = self.attn_mrope_m1_model.execute(
+                        streams_1, *self._qsa_args(il), pos_b, thw_1, *self.layer_weights[il]
+                    )
+                else:
+                    (streams_1,) = self.gdn_model.execute(
+                        streams_1, self.gdn_conv_states[il], self.gdn_ssm_states[il], *self.layer_weights[il]
+                    )
+            self.pos = idx + 1
+            if do_mtp:
+                self.mtp_kv_mrope_m1_model.execute(
+                    self._to_bf16(e_tok_1), self.mtp_pending_h, *self._qsa_args(None), pos_b, thw_1,
+                    *self.mtp_base_weights,
+                )
+                self.mtp_pending_h = streams_1
+                self.mtp_pos = self.pos
+            last_streams = streams_1
+            idx += 1
+
+        self.pos_delta = pos_delta
+        if not emit_logits:
+            return None
+        assert last_streams is not None
+        b_sz = int(last_streams.shape[0])
+        if b_sz > 1:
+            s_u16 = np.from_dlpack(last_streams.view(DType.uint16, (b_sz, HC, H)).to(self.cpu_dev))
+            last_streams = Buffer.from_dlpack(np.ascontiguousarray(s_u16[b_sz - 1 : b_sz])).view(
+                DType.bfloat16, (1, HC, H)
+            ).to(self.dev)
+        (logits_b,) = self.head_model.execute(last_streams, *self.head_weights)
+        return np.from_dlpack(logits_b.to(self.cpu_dev))[0].copy()
+
     def _save_cp_dedup(self) -> None:
         if self.max_checkpoints <= 0 or self.pos < 32:
             return
@@ -1924,6 +2566,7 @@ class Qwen4MAXDecoder:
         sync_mtp: bool = True,
         use_wmma: bool = True,
         save_cp: bool = True,
+        yield_hook: Callable[[], None] | None = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Multi-turn prompt prefix-cached prefill!
         1) Exact live continuation (0 ms restore, 0 KV copy): if live `history_tokens` is a strict prefix of `prompt_ids`.
@@ -1967,11 +2610,11 @@ class Qwen4MAXDecoder:
         # stripping on the next turn still reuses ~99.5% of the prompt KV cache!
         if save_cp and self.max_checkpoints > 0 and len(suffix) >= 64:
             split_n = len(suffix) - 16
-            self.prefill(suffix[:split_n], sync_mtp=sync_mtp, use_wmma=use_wmma, emit_logits=False)
+            self.prefill(suffix[:split_n], sync_mtp=sync_mtp, use_wmma=use_wmma, emit_logits=False, yield_hook=yield_hook)
             self._save_cp_dedup()
-            logits0 = self.prefill(suffix[split_n:], sync_mtp=sync_mtp, use_wmma=use_wmma, emit_logits=True)
+            logits0 = self.prefill(suffix[split_n:], sync_mtp=sync_mtp, use_wmma=use_wmma, emit_logits=True, yield_hook=yield_hook)
         else:
-            logits0 = self.prefill(suffix, sync_mtp=sync_mtp, use_wmma=use_wmma, emit_logits=True)
+            logits0 = self.prefill(suffix, sync_mtp=sync_mtp, use_wmma=use_wmma, emit_logits=True, yield_hook=yield_hook)
         assert logits0 is not None
 
         if save_cp and self.max_checkpoints > 0 and self.pos >= 64:
@@ -1985,25 +2628,104 @@ class Qwen4MAXDecoder:
         }
 
     @staticmethod
-    def _logits_to_probs(logits: np.ndarray, temperature: float, top_p: float) -> np.ndarray:
-        """Fast float32 temperature + top-p nucleus probability distribution."""
-        z = logits.astype(np.float32) / float(temperature)
+    def apply_penalties(
+        logits: np.ndarray,
+        recent_tokens: list[int] | None = None,
+        repeat_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
+    ) -> np.ndarray:
+        z = logits.astype(np.float32, copy=True)
+        if recent_tokens and (repeat_penalty != 1.0 or presence_penalty != 0.0):
+            seen = np.unique(np.asarray(recent_tokens[-256:], dtype=np.int64))
+            seen = seen[(seen >= 0) & (seen < z.shape[0])]
+            if len(seen) > 0:
+                if repeat_penalty != 1.0:
+                    vals = z[seen]
+                    z[seen] = np.where(vals > 0.0, vals / repeat_penalty, vals * repeat_penalty)
+                if presence_penalty != 0.0:
+                    z[seen] -= float(presence_penalty)
+        return z
+
+    @staticmethod
+    def _logits_to_probs(
+        logits: np.ndarray,
+        temperature: float,
+        top_p: float = 0.95,
+        top_k: int = 0,
+        min_p: float = 0.0,
+        recent_tokens: list[int] | None = None,
+        repeat_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
+    ) -> np.ndarray:
+        """Fast float32 penalties + temperature + top_k + min_p + top_p nucleus distribution."""
+        z = Qwen4MAXDecoder.apply_penalties(
+            logits,
+            recent_tokens=recent_tokens,
+            repeat_penalty=repeat_penalty,
+            presence_penalty=presence_penalty,
+        )
+        z = z / float(temperature)
         z -= np.max(z)
         p = np.exp(z)
         p /= np.sum(p)
-        if 0.0 < top_p < 1.0:
-            # Fast top-256 pre-filter (covers >99.999% of mass in <0.15 ms!) before sorting
-            top_k = 256
-            cand = np.argpartition(p, -top_k)[-top_k:]
-            order = cand[np.argsort(p[cand])[::-1]]
-            cdf = np.cumsum(p[order])
+
+        cand_k = int(top_k) if top_k and top_k > 0 else 256
+        cand_k = min(len(p), max(1, cand_k))
+        cand = np.argpartition(p, -cand_k)[-cand_k:] if cand_k < len(p) else np.arange(len(p))
+        order = cand[np.argsort(p[cand])[::-1]]
+        p_ord = p[order]
+
+        if min_p and min_p > 0.0 and len(p_ord) > 1:
+            thresh = float(min_p) * float(p_ord[0])
+            keep_m = p_ord >= thresh
+            if not np.any(keep_m):
+                keep_m[0] = True
+            order = order[keep_m]
+            p_ord = p_ord[keep_m]
+            p_ord = p_ord / np.sum(p_ord)
+
+        if 0.0 < top_p < 1.0 and len(p_ord) > 1:
+            cdf = np.cumsum(p_ord)
             cut = int(np.searchsorted(cdf, top_p)) + 1
-            keep = order[:cut]
-            out = np.zeros_like(p)
-            p_keep = p[keep]
-            out[keep] = p_keep / np.sum(p_keep)
-            return out
-        return p
+            order = order[:cut]
+            p_ord = p_ord[:cut]
+
+        out = np.zeros_like(p)
+        out[order] = p_ord / np.sum(p_ord)
+        return out
+
+    @staticmethod
+    def sample_logits(
+        logits: np.ndarray,
+        temperature: float = 0.0,
+        top_p: float = 0.95,
+        top_k: int = 0,
+        min_p: float = 0.0,
+        recent_tokens: list[int] | None = None,
+        repeat_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
+        rng: np.random.Generator | None = None,
+    ) -> int:
+        if temperature <= 1e-5:
+            z = Qwen4MAXDecoder.apply_penalties(
+                logits,
+                recent_tokens=recent_tokens,
+                repeat_penalty=repeat_penalty,
+                presence_penalty=presence_penalty,
+            )
+            return int(np.argmax(z))
+        probs = Qwen4MAXDecoder._logits_to_probs(
+            logits,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+            recent_tokens=recent_tokens,
+            repeat_penalty=repeat_penalty,
+            presence_penalty=presence_penalty,
+        )
+        r = rng if rng is not None else np.random.default_rng()
+        return int(r.choice(len(probs), p=probs))
 
     def _mtp_draft_k(
         self,
@@ -2012,11 +2734,17 @@ class Qwen4MAXDecoder:
         temperature: float = 0.0,
         top_p: float = 0.95,
         rng: np.random.Generator | None = None,
+        top_k: int = 0,
+        min_p: float = 0.0,
+        recent_tokens: list[int] | None = None,
+        repeat_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
     ) -> tuple[list[int], list[np.ndarray | None]]:
         """Draft k_draft candidate tokens using Layer-40 MTP (greedy OR stochastic w/ exact q_probs!)."""
         self._ensure_kv_capacity(self.pos + k_draft + 2)
         drafts: list[int] = []
         q_probs: list[np.ndarray | None] = []
+        rec = list(recent_tokens[-256:]) if recent_tokens else []
         cur_tok = first_tok
         cur_h = self.mtp_pending_h
         p = self.pos
@@ -2029,14 +2757,20 @@ class Qwen4MAXDecoder:
             )
             logits_np = np.from_dlpack(logits_b.to(self.cpu_dev))[0]
             if not stochastic:
-                d_tok = int(np.argmax(logits_np))
+                z = self.apply_penalties(logits_np, rec, repeat_penalty, presence_penalty)
+                d_tok = int(np.argmax(z))
                 q_probs.append(None)
             else:
-                qp = self._logits_to_probs(logits_np, temperature, top_p)
+                qp = self._logits_to_probs(
+                    logits_np, temperature, top_p,
+                    top_k=top_k, min_p=min_p,
+                    recent_tokens=rec, repeat_penalty=repeat_penalty, presence_penalty=presence_penalty,
+                )
                 assert rng is not None
                 d_tok = int(rng.choice(len(qp), p=qp))
                 q_probs.append(qp)
             drafts.append(d_tok)
+            rec.append(d_tok)
             cur_tok = d_tok
         return drafts, q_probs
 
@@ -2112,6 +2846,11 @@ class Qwen4MAXDecoder:
         top_p: float = 0.95,
         rng: np.random.Generator | None = None,
         k_draft: int = 2,
+        top_k: int = 0,
+        min_p: float = 0.0,
+        recent_tokens: list[int] | None = None,
+        repeat_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
     ) -> tuple[list[int], int]:
         """Run ONE Layer-40 MTP draft-k + verify-(k+1) cycle (k_draft=2 or 3, greedy OR stochastic!).
         Returns (emitted_tokens [1..k+1], n_drafts_accepted [0..k]).
@@ -2123,7 +2862,11 @@ class Qwen4MAXDecoder:
             rng = np.random.default_rng()
 
         # 1) Draft k_draft tokens with Layer-40 MTP
-        drafts, q_probs = self._mtp_draft_k(cur_tok, k_draft=k_draft, temperature=temperature, top_p=top_p, rng=rng)
+        drafts, q_probs = self._mtp_draft_k(
+            cur_tok, k_draft=k_draft, temperature=temperature, top_p=top_p, rng=rng,
+            top_k=top_k, min_p=min_p, recent_tokens=recent_tokens,
+            repeat_penalty=repeat_penalty, presence_penalty=presence_penalty,
+        )
         verify_toks = [cur_tok] + drafts
 
         # 2) Verify all M = k_draft + 1 tokens in ONE target forward pass!
@@ -2136,36 +2879,50 @@ class Qwen4MAXDecoder:
         # 3) Exact acceptance loop (greedy argmax OR Leviathan/Chen rejection sampling!)
         emitted: list[int] = []
         n_acc = 0
+        rec = list(recent_tokens[-256:]) if recent_tokens else []
         if not stochastic:
             for j in range(k_draft):
-                yj = int(np.argmax(logits_m[j]))
+                yj = int(np.argmax(self.apply_penalties(logits_m[j], rec, repeat_penalty, presence_penalty)))
                 if yj == drafts[j]:
                     emitted.append(drafts[j])
+                    rec.append(drafts[j])
                     n_acc += 1
                 else:
                     emitted.append(yj)
+                    rec.append(yj)
                     break
             else:
-                emitted.append(int(np.argmax(logits_m[k_draft])))
+                emitted.append(int(np.argmax(self.apply_penalties(logits_m[k_draft], rec, repeat_penalty, presence_penalty))))
         else:
             assert rng is not None
             for j in range(k_draft):
-                pj = self._logits_to_probs(logits_m[j], temperature, top_p)
+                pj = self._logits_to_probs(
+                    logits_m[j], temperature, top_p,
+                    top_k=top_k, min_p=min_p, recent_tokens=rec,
+                    repeat_penalty=repeat_penalty, presence_penalty=presence_penalty,
+                )
                 qj = q_probs[j]
                 assert qj is not None
                 dj = drafts[j]
                 rj = float(pj[dj]) / max(float(qj[dj]), 1e-12)
                 if rng.random() < min(1.0, rj):
                     emitted.append(dj)
+                    rec.append(dj)
                     n_acc += 1
                 else:
                     res = np.maximum(0.0, pj - qj)
                     rs = float(np.sum(res))
                     dist = (res / rs) if rs > 1e-12 else pj
-                    emitted.append(int(rng.choice(len(dist), p=dist)))
+                    chosen = int(rng.choice(len(dist), p=dist))
+                    emitted.append(chosen)
+                    rec.append(chosen)
                     break
             else:
-                p_last = self._logits_to_probs(logits_m[k_draft], temperature, top_p)
+                p_last = self._logits_to_probs(
+                    logits_m[k_draft], temperature, top_p,
+                    top_k=top_k, min_p=min_p, recent_tokens=rec,
+                    repeat_penalty=repeat_penalty, presence_penalty=presence_penalty,
+                )
                 emitted.append(int(rng.choice(len(p_last), p=p_last)))
 
         # 4) Zero-copy pointer-swap GDN rollback + MTP KV catch-up!

@@ -25,12 +25,19 @@ modular-lab/
 │   ├── layers/                     # Shared MAX Graph wrappers (fixed_point, hyper_connection)
 │   ├── quant_utils.py              # Group-32 INT8/INT4/BF16 packing helpers
 │   └── models/qwen4/               # Full Qwen4-35B-A3B MAX + Mojo engine & OpenAI server
-│       ├── decoder.py              # 40L + Layer-40 MTP decoder, dynamic 4K->1M KV, prefix cache
+│       ├── decoder.py              # 40L + Layer-40 MTP decoder, 4-slot KV, snapshots, MEF cache
 │       ├── gguf_loader.py          # Zero-copy GGUF shard reader + memmapped PLE lookup
-│       ├── gguf_tokenizer.py       # Rust BPE tokenizer loaded directly from GGUF metadata
-│       └── server.py               # OpenAI-compatible HTTP/SSE server (`qwen4-serve`)
+│       ├── gguf_tokenizer.py       # Rust BPE tokenizer + Qwen4 ChatML/tools formatter
+│       ├── vision.py               # 27-layer BF16 ViT + merger encoder (mmproj-BF16.gguf)
+│       └── server.py               # OpenAI/OpenCode HTTP/SSE server + worker supervisor
+├── deploy/
+│   └── qwen4-max.service           # Production systemd unit for Strix Halo (`10.42.0.2:8080`)
 ├── tests/
-│   └── test_gguf_ops.py            # 15/15 cross-GPU kernel tests (no GGUF files required)
+│   ├── test_gguf_ops.py            # Cross-GPU Mojo kernel tests (no GGUF files required)
+│   ├── test_server_protocol.py     # ChatML, tool_call parser, effort, sampling & MEF hash tests
+│   ├── test_vision_vit.py          # ViT preprocessing & MAX GPU block/merger tests
+│   ├── test_multimodal_prompt.py   # IMRoPE 3D positions & qwen4_qsa_sparse_attn_mrope GPU test
+│   └── test_slots.py               # 4-slot prefix/LRU, snapshot path guard & supervisor tests
 └── benchmarks/
     └── bench_qwen4_long_context.py # 20K needle-in-a-haystack, prefix cache & 512K/1M proof
 ```
@@ -76,11 +83,18 @@ To precompile just the Mojo custom op package:
 uv run mojo precompile custom_ops -o /tmp/custom_ops.mojoc
 ```
 
-### 3. Serve `Qwen4-35B-A3B` from existing GGUF shards
+### 3. Serve `Qwen4-35B-A3B` from existing GGUF shards (with Vision, 4 Slots, MEF Cache & Lifecycle)
 ```bash
 uv run qwen4-serve \
   --shards /path/to/Qwen4-35B-A3B-00001-of-00002.gguf /path/to/Qwen4-35B-A3B-00002-of-00002.gguf \
-  --host 127.0.0.1 --port 8090 --max-seq 524288
+  --mmproj /path/to/mmproj-BF16.gguf \
+  --num-slots 4 --host 127.0.0.1 --port 8090 --max-seq 524288
+```
+
+See [deploy/qwen4-max.service](deploy/qwen4-max.service) for the production systemd unit (`10.42.0.2:8080`). For unit tests (including ViT, IMRoPE, protocol, and supervisor checks):
+
+```bash
+uv run python -m unittest -v tests/test_server_protocol.py tests/test_vision_vit.py tests/test_multimodal_prompt.py tests/test_slots.py
 ```
 
 Or pass shards via environment variable:
@@ -97,12 +111,13 @@ uv run python benchmarks/bench_qwen4_long_context.py
 - **Native RDNA 3.5 `v_wmma_f32_16x16x16_bf16` prefill:** Fused dequant-in-WMMA dense GEMMs, 16-token WMMA MoE tiles, and 32-token chunkwise parallel WY-form GatedDeltaNet (3.3× faster than sequential GDN prefill).
 - **Zero-recompile dynamic `4K → 1M` paged KV:** Symbolic `"kv_cap"` / `"pool_cap"` MAX `BufferType` dimensions let one compiled graph grow on demand on GPU (`4K → 16K → 64K → 256K → 512K → 1M`) in `< 1 s` without restarting or recompiling.
 - **Native Qwen4 QSA Sparse Token Indexer:** Pools every 4 raw indexer keys, scores completed blocks with 4-head ReLU dot products, and selects exact Top-512 blocks via a 2-pass 256-bin LDS `ds_add_u32` histogram across all 10 Full-Attention layers and Layer-40 MTP.
+- **Full OpenCode & Multimodal Parity:** Exact ChatML tool calling (`tools` → `tool_calls`), `<think>` `reasoning_content` split (`off`/`low`/`medium`/`high`/`xhigh`), `mmproj-BF16.gguf` ViT vision + `[11, 11, 10, 0]` IMRoPE (`93.5 tok/s` multimodal prefill, `21.5 GB` active across 4 slots), `.npz` KV disk snapshots, MEF disk caching (`66–67s` warm reload), and worker-supervisor `/models/unload` (frees `~108 GB` `MemAvailable`) with automatic warm-MEF reload.
 
 ---
 
 ## Roadmap & TODOs
 
-See [TODO.md](TODO.md) for planned work (OpenAI/OpenCode tool calling & `reasoning_content` streaming, MAX graph caching/full-trunk fusion, WMMA sparse prefill attention, and `max.pipelines` integration).
+See [TODO.md](TODO.md) for completed milestones and remaining optimization work (full-trunk graph fusion, mid-size WMMA prefill tier, WMMA sparse prefill attention, and `max.pipelines` integration).
 
 ---
 

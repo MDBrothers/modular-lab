@@ -26,8 +26,8 @@ Tracked next steps for `modular-lab` — covering both daily-driver OpenCode usa
   - Reduces both MEF reload time and per-token Python `.execute()` dispatch overhead.
 
 ## 3. Prefill & Ultra-Long-Context Performance
-- [ ] **Mid-tier `M = 128` / `M = 256` WMMA prefill graph:**
-  - Eliminate the throughput drop when non-512-aligned prompt tails fall back to `M = 16`.
+- [x] **Mid-tier `M = 128` WMMA prefill graph:**
+  - Eliminated the `M = 16` fallback cliff for 128–511 token prompt/tool tails in `decoder.py` (`512 -> 128 -> 16 -> 1`), plus added idle oversized KV slot shrinking (`900s` -> `initial_kv_cap`), `POST /slots/reset`, case-insensitive boolean tool coercion, and `ThinkLoopDetector` in `server.py`.
 - [ ] **WMMA sparse prefill attention (`custom_ops/qsa_sparse_attn.mojo`):**
   - Replace the decode-style 4-warp loop during `M = 512` prefill with a tiled `v_wmma` attention kernel to push `20K+` prefill closer to `900+ tok/s`.
 - [ ] **`128K–256K` live Needle-in-a-Haystack benchmark:**

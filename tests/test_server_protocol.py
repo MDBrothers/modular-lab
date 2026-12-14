@@ -185,6 +185,83 @@ class TestServerProtocol(unittest.TestCase):
         self.assertEqual(fp1, fp2)
         self.assertNotEqual(fp1, fp3)
 
+    def test_qwen4_pretokenizer_underscore_hyphen_digits_and_specials(self):
+        vocab = (
+            [chr(97 + i) for i in range(26)]
+            + [str(d) for d in range(10)]
+            + ["-", "_", "Ġ", "Ċ"]
+            + [
+                "ap", "pl", "pli", "plia", "plian", "plianc", "pliance",
+                "-m", "-me", "-med", "-medi", "-media",
+                "_m", "_me", "_med", "_medi", "_media",
+                "_s", "_st", "_sta", "_stat", "_statu", "_status",
+                "ĊĊ",
+                "_direct",
+            ]
+        )
+        specials = [
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<tool_call>",
+            "</tool_call>",
+            "<|vision_start|>",
+            "<|image_pad|>",
+            "<|vision_end|>",
+        ]
+        ttypes = [1] * len(vocab) + [3] * len(specials)
+        vocab = vocab + specials
+        merges = [
+            "a p",
+            "p l", "pl i", "pli a", "plia n", "plian c", "plianc e",
+            "- m", "-m e", "-me d", "-med i", "-medi a",
+            "_ m", "_m e", "_me d", "_med i", "_medi a",
+            "_ s", "_s t", "_st a", "_sta t", "_stat u", "_statu s",
+            "Ċ Ċ",
+        ]
+
+        class _Qwen4PreReader:
+            fields = {
+                "tokenizer.ggml.pre": _DummyField("qwen4"),
+                "tokenizer.ggml.tokens": _DummyField(vocab),
+                "tokenizer.ggml.merges": _DummyField(merges),
+                "tokenizer.ggml.token_type": _DummyField(ttypes),
+                "tokenizer.ggml.eos_token_id": _DummyField(vocab.index("<|endoftext|>")),
+            }
+
+        class _Qwen4PreLoader:
+            readers = [_Qwen4PreReader()]
+
+        tok = Qwen4GGUFTokenizer(_Qwen4PreLoader())
+        self.assertEqual(tok.pre_tokenizer_name, "qwen4")
+
+        # Hyphen and underscore must attach to the following word rather than splitting standalone
+        ids_ident = tok.encode("appliance-media_media_status")
+        self.assertEqual(
+            ids_ident,
+            [tok.vocab[t] for t in ("ap", "pliance", "-media", "_media", "_status")],
+        )
+
+        # ignore_merges=True must emit whole-vocab pre-tokens directly even without merges
+        self.assertEqual(tok.encode("_direct"), [tok.vocab["_direct"]])
+
+        # Digits split individually per \p{N}
+        self.assertEqual(tok.encode("2026"), [tok.vocab[d] for d in ("2", "0", "2", "6")])
+
+        # Double newline coalesces to ĊĊ
+        self.assertEqual(tok.encode("\n\n"), [tok.vocab["ĊĊ"]])
+
+        # Special tokens and round-trip decode remain exact
+        chat = (
+            "<|im_start|>assistant\n<tool_call>"
+            "appliance-media_media_status"
+            "</tool_call><|vision_start|><|image_pad|><|vision_end|><|im_end|>"
+        )
+        chat_ids = tok.encode(chat)
+        for sp in ("<|im_start|>", "<tool_call>", "</tool_call>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>", "<|im_end|>"):
+            self.assertIn(tok.vocab[sp], chat_ids)
+        self.assertEqual(tok.decode(chat_ids, skip_special_tokens=False), chat)
+
 
 if __name__ == "__main__":
     unittest.main()

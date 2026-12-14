@@ -4,7 +4,17 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
+from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, pre_tokenizers
+
+QWEN4_PRE_REGEX = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+    r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
+    r"|\p{N}"
+    r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
 
 _EFFORT_ALIASES = {
     "none": "off",
@@ -206,8 +216,22 @@ class Qwen4GGUFTokenizer:
         self.vocab = {tok: i for i, tok in enumerate(tokens)}
         merges = [tuple(m.split(" ", 1)) for m in merges_raw]
 
-        tok = Tokenizer(models.BPE(vocab=self.vocab, merges=merges))
-        tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True)
+        pre_name = (
+            str(r0.fields["tokenizer.ggml.pre"].contents()).strip().lower()
+            if "tokenizer.ggml.pre" in r0.fields
+            else "qwen4"
+        )
+        self.pre_tokenizer_name = pre_name
+        ignore_merges = pre_name in ("qwen4", "qwen35")
+
+        tok = Tokenizer(models.BPE(vocab=self.vocab, merges=merges, ignore_merges=ignore_merges))
+        if pre_name in ("qwen4", "qwen35", "qwen2"):
+            tok.pre_tokenizer = pre_tokenizers.Sequence([
+                pre_tokenizers.Split(Regex(QWEN4_PRE_REGEX), behavior="isolated", invert=False),
+                pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+            ])
+        else:
+            tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True)
         tok.decoder = decoders.ByteLevel()
 
         seen_special: set[str] = set()

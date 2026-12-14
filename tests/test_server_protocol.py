@@ -11,6 +11,7 @@ from modular_lab.models.qwen4.gguf_tokenizer import Qwen4GGUFTokenizer, resolve_
 from modular_lab.models.qwen4.server import (
     ChatStreamParser,
     ThinkLoopDetector,
+    _pil_to_rgb_composited,
     parse_sampling_params,
     parse_tool_call_block,
 )
@@ -352,6 +353,16 @@ class TestServerProtocol(unittest.TestCase):
         post_phrase = [42, 43, 44, 45, 46]
         post_actions = [det2.feed(tid) for _ in range(30) for tid in post_phrase]
         self.assertIn("stop", post_actions)
+
+        # 4) RGBA transparent magenta garbage composites cleanly to dark matte instead of leaking (255, 0, 255)
+        from PIL import Image
+
+        im = Image.new("RGBA", (4, 4), (255, 0, 255, 0))
+        im.putpixel((1, 1), (200, 150, 50, 255))
+        rgb = _pil_to_rgb_composited(im)
+        self.assertEqual(rgb.mode, "RGB")
+        self.assertEqual(rgb.getpixel((0, 0)), (32, 34, 40))
+        self.assertEqual(rgb.getpixel((1, 1)), (200, 150, 50))
 
 
 if __name__ == "__main__":

@@ -113,6 +113,16 @@ def resolve_snapshot_path(cache_dir: str | Path | None, filename: str) -> Path:
     return target
 
 
+def _pil_to_rgb_composited(im: Image.Image) -> Image.Image:
+    """Composite RGBA/LA/PA images over a neutral dark matte so alpha=0 RGB garbage never leaks to ViT."""
+    if im.mode in ("RGBA", "LA", "PA"):
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGBA", rgba.size, (32, 34, 40, 255))
+        bg.paste(rgba, (0, 0), rgba)
+        return bg.convert("RGB")
+    return im.convert("RGB")
+
+
 def _decode_image_part(part: dict[str, Any]) -> Image.Image:
     url = ""
     img_url = part.get("image_url")
@@ -124,7 +134,7 @@ def _decode_image_part(part: dict[str, Any]) -> Image.Image:
         url = str(part["url"])
     elif isinstance(part.get("data"), str):
         raw = base64.b64decode(part["data"])
-        return Image.open(io.BytesIO(raw)).convert("RGB")
+        return _pil_to_rgb_composited(Image.open(io.BytesIO(raw)))
 
     if not url:
         raise ValueError("Empty image reference in content part")
@@ -133,16 +143,16 @@ def _decode_image_part(part: dict[str, Any]) -> Image.Image:
         if ";base64" not in header:
             raise ValueError(f"Unsupported non-base64 data URI: {header[:40]}")
         raw = base64.b64decode(b64)
-        return Image.open(io.BytesIO(raw)).convert("RGB")
+        return _pil_to_rgb_composited(Image.open(io.BytesIO(raw)))
     if url.startswith("file://"):
         p = Path(url[len("file://") :])
-        return Image.open(p).convert("RGB")
+        return _pil_to_rgb_composited(Image.open(p))
     if url.startswith(("http://", "https://")):
         req = urllib.request.Request(url, headers={"User-Agent": "modular-lab-qwen4/1.0"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             raw = resp.read(32 * 1024 * 1024)
-        return Image.open(io.BytesIO(raw)).convert("RGB")
-    return Image.open(Path(url)).convert("RGB")
+        return _pil_to_rgb_composited(Image.open(io.BytesIO(raw)))
+    return _pil_to_rgb_composited(Image.open(Path(url)))
 
 
 def extract_ordered_images(messages: list[dict[str, Any]]) -> list[Image.Image]:

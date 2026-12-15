@@ -1300,38 +1300,70 @@ class SlotState:
     mtp_pos: int = 0
     mtp_pending_h: Buffer | None = None
     history_tokens: list[int] = field(default_factory=list)
+    image_hashes: list[str] = field(default_factory=list)
     checkpoints: list[dict[str, Any]] = field(default_factory=list)
     in_use: bool = False
     last_used: float = 0.0
     has_images: bool = False
 
 
+def _count_image_spans(token_ids: list[int], end: int, image_pad_id: int = IMAGE_PAD_ID) -> int | None:
+    """Count complete <|image_pad|> spans in token_ids[:end]; return None if `end` splits a span."""
+    if end <= 0:
+        return 0
+    n = len(token_ids)
+    if end < n and token_ids[end - 1] == image_pad_id and token_ids[end] == image_pad_id:
+        return None
+    count = 0
+    in_span = False
+    for i in range(min(end, n)):
+        if token_ids[i] == image_pad_id:
+            if not in_span:
+                count += 1
+                in_span = True
+        else:
+            in_span = False
+    return count
+
+
 def select_slot_candidate(
     slots: list[Any],
     prompt_ids: list[int] | None = None,
     has_images: bool = False,
+    image_hashes: list[str] | None = None,
 ) -> tuple[int, int]:
-    """Choose best idle slot via longest matching prefix (text) or LRU eviction -> (slot_id, matched_len)."""
+    """Choose best idle slot via longest matching prefix (text or multimodal) or LRU eviction -> (slot_id, matched_len)."""
     idle = [s for s in slots if not s.in_use]
     if not idle:
         raise RuntimeError("No idle slots available")
 
-    if not has_images and prompt_ids:
+    if prompt_ids:
         best_slot = None
         best_len = 0
         n_prompt = len(prompt_ids)
+        img_hashes = list(image_hashes or [])
+
+        def _candidate_matches(cand_tokens: list[int], cand_hashes: list[str]) -> int:
+            n_cand = len(cand_tokens)
+            if not (0 < n_cand < n_prompt) or prompt_ids[:n_cand] != cand_tokens:
+                return 0
+            n_imgs = _count_image_spans(prompt_ids, n_cand)
+            if n_imgs is None:
+                return 0
+            if n_imgs > 0:
+                if not has_images or len(cand_hashes) < n_imgs or cand_hashes[:n_imgs] != img_hashes[:n_imgs]:
+                    return 0
+            elif cand_hashes:
+                return 0
+            return n_cand
+
         for s in idle:
-            if s.has_images or s.kv_cap == 0:
+            if s.kv_cap == 0:
                 continue
-            cand_best = 0
-            n_hist = len(s.history_tokens)
-            if 0 < n_hist < n_prompt and prompt_ids[:n_hist] == s.history_tokens:
-                cand_best = max(cand_best, n_hist)
+            s_hashes = getattr(s, "image_hashes", [])
+            cand_best = _candidate_matches(s.history_tokens, s_hashes)
             for cp in s.checkpoints:
-                toks = cp["tokens"]
-                n_cp = len(toks)
-                if 0 < n_cp < n_prompt and prompt_ids[:n_cp] == toks:
-                    cand_best = max(cand_best, n_cp)
+                cand_best = max(cand_best, _candidate_matches(cp["tokens"], cp.get("image_hashes", [])))
             if cand_best > best_len or (
                 cand_best > 0 and cand_best == best_len and best_slot is not None and s.last_used > best_slot.last_used
             ):
@@ -1522,6 +1554,7 @@ class Qwen4MAXDecoder:
             self._load_mtp_weights()
         print(f"[Qwen4MAX] All weights loaded in {time.perf_counter()-tw:.2f}s (free_mem={self.dev.stats['free_memory']/1e9:.1f} GB)!", flush=True)
         self._init_shared_scratch()
+        self.image_hashes: list[str] = []
         self.bind_slot(0)
         # Warm PLE OS page cache AFTER GPU GTT allocations so amdgpu ttm does not evict it!
         if warm_ple:
@@ -1886,6 +1919,8 @@ class Qwen4MAXDecoder:
         s.mtp_pos = self.mtp_pos
         s.mtp_pending_h = getattr(self, "mtp_pending_h", None)
         s.history_tokens = self.history_tokens
+        s.image_hashes = getattr(self, "image_hashes", [])
+        s.has_images = bool(s.image_hashes)
         s.checkpoints = self._checkpoints
 
     def bind_slot(self, slot_id: int) -> None:
@@ -1919,12 +1954,20 @@ class Qwen4MAXDecoder:
             if s.mtp_pending_h is not None:
                 self.mtp_pending_h = s.mtp_pending_h
             self.history_tokens = s.history_tokens
+            self.image_hashes = list(getattr(s, "image_hashes", []))
             self._checkpoints = s.checkpoints
 
-    def acquire_slot(self, prompt_ids: list[int] | None = None, has_images: bool = False) -> int:
+    def acquire_slot(
+        self,
+        prompt_ids: list[int] | None = None,
+        has_images: bool = False,
+        image_hashes: list[str] | None = None,
+    ) -> int:
         """Select & bind best idle slot via prefix affinity or LRU; marks it in_use."""
         self._sync_bound_slot()
-        slot_id, matched_len = select_slot_candidate(self.slots, prompt_ids=prompt_ids, has_images=has_images)
+        slot_id, matched_len = select_slot_candidate(
+            self.slots, prompt_ids=prompt_ids, has_images=has_images, image_hashes=image_hashes
+        )
         s = self.slots[slot_id]
         s.in_use = True
         s.last_used = time.monotonic()
@@ -2073,6 +2116,7 @@ class Qwen4MAXDecoder:
         self.pos = 0
         self.pos_delta = 0
         self.history_tokens = []
+        self.image_hashes = []
         self._checkpoints = []
         self.ple_conv_hist = Buffer.from_numpy(np.zeros((9, HC_DIM), dtype=np.float32)).to(self.dev)
         self.gdn_conv_states = {}
@@ -2106,6 +2150,7 @@ class Qwen4MAXDecoder:
             "pos": self.pos,
             "pos_delta": self.pos_delta,
             "tokens": list(self.history_tokens),
+            "image_hashes": list(getattr(self, "image_hashes", [])),
             "ple_conv_hist": np.from_dlpack(self.ple_conv_hist.to(self.cpu_dev)).copy(),
             "gdn_conv": {il: np.from_dlpack(b.to(self.cpu_dev)).copy() for il, b in self.gdn_conv_states.items()},
             "gdn_ssm": {il: np.from_dlpack(b.to(self.cpu_dev)).copy() for il, b in self.gdn_ssm_states.items()},
@@ -2124,6 +2169,7 @@ class Qwen4MAXDecoder:
         self.pos = int(cp["pos"])
         self.pos_delta = int(cp.get("pos_delta", 0))
         self.history_tokens = list(cp["tokens"])
+        self.image_hashes = list(cp.get("image_hashes", []))
         self.ple_conv_hist = Buffer.from_numpy(cp["ple_conv_hist"]).to(self.dev)
         for il, arr in cp["gdn_conv"].items():
             self.gdn_conv_states[il] = Buffer.from_numpy(arr).to(self.dev)
@@ -2646,6 +2692,261 @@ class Qwen4MAXDecoder:
         (logits_b,) = self.head_model.execute(last_streams, *self.head_weights)
         return np.from_dlpack(logits_b.to(self.cpu_dev))[0].copy()
 
+    def prefill_multimodal_cached(
+        self,
+        token_ids: list[int],
+        image_embeddings: list[np.ndarray],
+        image_grids: list[tuple[int, int, int]],
+        image_hashes: list[str],
+        image_pad_id: int = IMAGE_PAD_ID,
+        sync_mtp: bool = True,
+        emit_logits: bool = True,
+        save_cp: bool = True,
+        yield_hook: Callable[[], None] | None = None,
+    ) -> tuple[np.ndarray | None, dict[str, Any]]:
+        """Prefix-cached multimodal prefill reusing live KV / checkpoints when text + image hashes match."""
+        assert self.has_vision, "Decoder initialized without mmproj_path (vision disabled)"
+        n = len(token_ids)
+        assert n >= 1
+        mtp_ok = (not (self.enable_mtp and sync_mtp)) or (self.mtp_pos == self.pos)
+        hit_type = "miss"
+        reused = 0
+        n_prefix_imgs = 0
+
+        n_live = len(self.history_tokens)
+        live_imgs = _count_image_spans(token_ids, n_live, image_pad_id=image_pad_id) if n_live > 0 else 0
+        live_hashes = getattr(self, "image_hashes", [])
+        if (
+            mtp_ok
+            and 0 < n_live < n
+            and token_ids[:n_live] == self.history_tokens
+            and live_imgs is not None
+            and len(live_hashes) == live_imgs
+            and live_hashes == image_hashes[:live_imgs]
+        ):
+            hit_type = "live"
+            reused = n_live
+            n_prefix_imgs = live_imgs
+        else:
+            best_idx = -1
+            best_imgs = 0
+            for ci in range(len(self._checkpoints) - 1, -1, -1):
+                cp = self._checkpoints[ci]
+                cp_toks = cp["tokens"]
+                n_cp = len(cp_toks)
+                cp_mtp_ok = (not (self.enable_mtp and sync_mtp)) or (cp.get("mtp_pos") == n_cp)
+                cp_imgs = _count_image_spans(token_ids, n_cp, image_pad_id=image_pad_id) if n_cp > 0 else 0
+                cp_hashes = cp.get("image_hashes", [])
+                if (
+                    cp_mtp_ok
+                    and 0 < n_cp < n
+                    and token_ids[:n_cp] == cp_toks
+                    and cp_imgs is not None
+                    and len(cp_hashes) == cp_imgs
+                    and cp_hashes == image_hashes[:cp_imgs]
+                ):
+                    best_idx = ci
+                    best_imgs = cp_imgs
+                    break
+            if best_idx >= 0:
+                cp = self._checkpoints[best_idx]
+                self.restore_checkpoint(cp)
+                self._checkpoints = self._checkpoints[: best_idx + 1]
+                hit_type = "checkpoint"
+                reused = int(cp["pos"])
+                n_prefix_imgs = best_imgs
+            else:
+                self.reset_state(shrink_kv=False)
+                hit_type = "miss"
+                reused = 0
+                n_prefix_imgs = 0
+
+        pos_thw_full, final_pos_delta = compute_mrope_positions(
+            token_ids, image_grids, image_pad_id=image_pad_id, start_pos=0
+        )
+        suffix = token_ids[reused:]
+        logits0: np.ndarray | None = None
+
+        if image_pad_id not in suffix:
+            self.pos_delta = int(pos_thw_full[reused, 0]) - reused
+            if save_cp and self.max_checkpoints > 0 and len(suffix) >= 64:
+                split_n = len(suffix) - 16
+                self.prefill(suffix[:split_n], sync_mtp=sync_mtp, use_wmma=True, emit_logits=False, yield_hook=yield_hook)
+                self._save_cp_dedup()
+                logits0 = self.prefill(
+                    suffix[split_n:], sync_mtp=sync_mtp, use_wmma=True, emit_logits=emit_logits, yield_hook=yield_hook
+                )
+            else:
+                logits0 = self.prefill(
+                    suffix, sync_mtp=sync_mtp, use_wmma=True, emit_logits=emit_logits, yield_hook=yield_hook
+                )
+        else:
+            first_img_abs = reused + suffix.index(image_pad_id)
+            last_img_end = n
+            while last_img_end > first_img_abs and token_ids[last_img_end - 1] != image_pad_id:
+                last_img_end -= 1
+
+            if first_img_abs > reused:
+                self.pos_delta = int(pos_thw_full[reused, 0]) - reused
+                self.prefill(
+                    token_ids[reused:first_img_abs],
+                    sync_mtp=sync_mtp,
+                    use_wmma=True,
+                    emit_logits=False,
+                    yield_hook=yield_hook,
+                )
+                if save_cp and self.max_checkpoints > 0 and self.pos >= 64:
+                    self._save_cp_dedup()
+
+            self._ensure_kv_capacity(n + 8)
+            span_ids = token_ids[first_img_abs:last_img_end]
+            span_len = len(span_ids)
+            e_tok = self.loader.lookup_token_embd(span_ids).copy()
+            img_idx = n_prefix_imgs
+            si = 0
+            while si < span_len:
+                if span_ids[si] == image_pad_id:
+                    s0 = si
+                    while si < span_len and span_ids[si] == image_pad_id:
+                        si += 1
+                    emb = np.asarray(image_embeddings[img_idx], dtype=np.float32)
+                    assert emb.shape == (si - s0, H), f"Image emb shape {emb.shape} mismatch for span {si - s0}"
+                    e_tok[s0:si] = emb
+                    img_idx += 1
+                else:
+                    si += 1
+            assert img_idx == len(image_embeddings), f"Used {img_idx} embeddings of {len(image_embeddings)}"
+
+            e_ple = self.loader.lookup_ple_embd(span_ids, prev_tokens=self.history_tokens)
+            self.history_tokens.extend(int(t) for t in span_ids)
+            thw_span = pos_thw_full[first_img_abs:last_img_end]
+            C = self.prefill_chunk
+            do_mtp = self.enable_mtp and sync_mtp
+            last_streams: Buffer | None = None
+            rel = 0
+
+            def _step_m1(r_idx: int) -> Buffer:
+                abs_idx = first_img_abs + r_idx
+                e_tok_1 = e_tok[r_idx : r_idx + 1]
+                e_ple_1 = e_ple[r_idx : r_idx + 1]
+                thw_1 = Buffer.from_numpy(np.ascontiguousarray(thw_span[r_idx : r_idx + 1])).to(self.dev)
+                delta_tail = (int(pos_thw_full[abs_idx - 3, 0]) - (abs_idx - 3)) if (abs_idx & 3) == 3 and abs_idx >= 3 else 0
+                pos_b = self._pos_buf(abs_idx, delta=delta_tail)
+                streams_1 = self._to_bf16(np.broadcast_to(e_tok_1[:, None, :], (1, HC, H)).copy())
+                ple_b = self._to_bf16(e_ple_1)
+                for il in range(N_LAYERS):
+                    if il == PLE_LAYER:
+                        streams_1, self.ple_conv_hist = self.ple_model.execute(
+                            streams_1, ple_b, self.ple_conv_hist, *self.ple_weights
+                        )
+                    if il in FULL_ATTN_LAYERS:
+                        (streams_1,) = self.attn_mrope_m1_model.execute(
+                            streams_1, *self._qsa_args(il), pos_b, thw_1, *self.layer_weights[il]
+                        )
+                    else:
+                        (streams_1,) = self.gdn_model.execute(
+                            streams_1, self.gdn_conv_states[il], self.gdn_ssm_states[il], *self.layer_weights[il]
+                        )
+                self.pos = abs_idx + 1
+                if do_mtp:
+                    self.mtp_kv_mrope_m1_model.execute(
+                        self._to_bf16(e_tok_1), self.mtp_pending_h, *self._qsa_args(None), pos_b, thw_1,
+                        *self.mtp_base_weights,
+                    )
+                    self.mtp_pending_h = streams_1
+                    self.mtp_pos = self.pos
+                return streams_1
+
+            while rel < span_len and (self.pos & 3) != 0:
+                last_streams = _step_m1(rel)
+                rel += 1
+
+            mp_chunks = 0
+            while rel + C <= span_len:
+                p_start = self.pos
+                e_tok_c = e_tok[rel : rel + C]
+                e_ple_c = e_ple[rel : rel + C]
+                thw_c = Buffer.from_numpy(np.ascontiguousarray(thw_span[rel : rel + C])).to(self.dev)
+                pos_b = self._pos_buf(p_start, delta=0)
+                streams_c = self._to_bf16(np.broadcast_to(e_tok_c[:, None, :], (C, HC, H)).copy())
+                ple_b = self._to_bf16(e_ple_c)
+                for il in range(N_LAYERS):
+                    if il == PLE_LAYER:
+                        streams_c, self.ple_conv_hist = self.ple_mp_model.execute(
+                            streams_c, ple_b, self.ple_conv_hist, *self.ple_weights
+                        )
+                    if il in FULL_ATTN_LAYERS:
+                        (streams_c,) = self.attn_mrope_mp_model.execute(
+                            streams_c, *self._qsa_args(il), pos_b, thw_c, *self.layer_weights_mp[il]
+                        )
+                    else:
+                        (streams_c,) = self.gdn_mp_model.execute(
+                            streams_c, self.gdn_conv_states[il], self.gdn_ssm_states[il], *self.layer_weights_mp[il]
+                        )
+                self.pos = p_start + C
+                if do_mtp:
+                    s_u16 = np.from_dlpack(streams_c.view(DType.uint16, (C, HC, H)).to(self.cpu_dev)).copy()
+                    prev_u16 = np.from_dlpack(self.mtp_pending_h.view(DType.uint16, (1, HC, H)).to(self.cpu_dev)).copy()
+                    h_batch = Buffer.from_dlpack(np.ascontiguousarray(np.concatenate([prev_u16, s_u16[:-1]], axis=0))).view(
+                        DType.bfloat16, (C, HC, H)
+                    ).to(self.dev)
+                    self.mtp_kv_mrope_m16_model.execute(
+                        self._to_bf16(e_tok_c), h_batch, *self._qsa_args(None), pos_b, thw_c, *self.mtp_kv_prefill_weights
+                    )
+                    self.mtp_pending_h = Buffer.from_dlpack(np.ascontiguousarray(s_u16[C - 1 : C])).view(
+                        DType.bfloat16, (1, HC, H)
+                    ).to(self.dev)
+                    self.mtp_pos = self.pos
+                last_streams = streams_c
+                rel += C
+                mp_chunks += 1
+                if yield_hook is not None and mp_chunks % 4 == 0 and rel < span_len:
+                    yield_hook()
+
+            while rel < span_len:
+                last_streams = _step_m1(rel)
+                rel += 1
+
+            self.image_hashes = list(image_hashes)
+            self.pos_delta = final_pos_delta
+            if 0 <= self._bound_slot_id < len(self.slots):
+                self.slots[self._bound_slot_id].has_images = bool(self.image_hashes)
+                self._sync_bound_slot()
+
+            if last_img_end < n:
+                tail_txt = token_ids[last_img_end:]
+                if save_cp and self.max_checkpoints > 0 and len(tail_txt) >= 64:
+                    split_n = len(tail_txt) - 16
+                    self.prefill(tail_txt[:split_n], sync_mtp=sync_mtp, use_wmma=True, emit_logits=False, yield_hook=yield_hook)
+                    self._save_cp_dedup()
+                    logits0 = self.prefill(
+                        tail_txt[split_n:], sync_mtp=sync_mtp, use_wmma=True, emit_logits=emit_logits, yield_hook=yield_hook
+                    )
+                else:
+                    logits0 = self.prefill(
+                        tail_txt, sync_mtp=sync_mtp, use_wmma=True, emit_logits=emit_logits, yield_hook=yield_hook
+                    )
+            elif emit_logits:
+                assert last_streams is not None
+                b_sz = int(last_streams.shape[0])
+                if b_sz > 1:
+                    s_u16 = np.from_dlpack(last_streams.view(DType.uint16, (b_sz, HC, H)).to(self.cpu_dev))
+                    last_streams = Buffer.from_dlpack(np.ascontiguousarray(s_u16[b_sz - 1 : b_sz])).view(
+                        DType.bfloat16, (1, HC, H)
+                    ).to(self.dev)
+                (logits_b,) = self.head_model.execute(last_streams, *self.head_weights)
+                logits0 = np.from_dlpack(logits_b.to(self.cpu_dev))[0].copy()
+
+        if save_cp and self.max_checkpoints > 0 and self.pos >= 64:
+            self._save_cp_dedup()
+
+        return logits0, {
+            "hit_type": hit_type,
+            "cached_tokens": reused,
+            "prefilled_tokens": len(suffix),
+            "total_prompt_tokens": n,
+        }
+
     def _save_cp_dedup(self) -> None:
         if self.max_checkpoints <= 0 or self.pos < 32:
             return
@@ -2675,7 +2976,7 @@ class Qwen4MAXDecoder:
 
         # 1) Check live continuation (most common raw/non-thinking continuation: 0 ms restore!)
         n_live = len(self.history_tokens)
-        if mtp_ok and 0 < n_live < len(prompt_ids) and prompt_ids[:n_live] == self.history_tokens:
+        if mtp_ok and not getattr(self, "image_hashes", []) and 0 < n_live < len(prompt_ids) and prompt_ids[:n_live] == self.history_tokens:
             hit_type = "live"
             reused = n_live
         else:
@@ -2685,7 +2986,7 @@ class Qwen4MAXDecoder:
                 cp_toks = self._checkpoints[ci]["tokens"]
                 n_cp = len(cp_toks)
                 cp_mtp_ok = (not (self.enable_mtp and sync_mtp)) or (self._checkpoints[ci].get("mtp_pos") == n_cp)
-                if cp_mtp_ok and 0 < n_cp < len(prompt_ids) and prompt_ids[:n_cp] == cp_toks:
+                if cp_mtp_ok and not self._checkpoints[ci].get("image_hashes") and 0 < n_cp < len(prompt_ids) and prompt_ids[:n_cp] == cp_toks:
                     best_idx = ci
                     break
             if best_idx >= 0:

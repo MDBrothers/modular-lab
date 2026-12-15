@@ -12,6 +12,7 @@ import argparse
 import atexit
 import base64
 import gc
+import hashlib
 import http.client
 import io
 import json
@@ -506,6 +507,8 @@ class Qwen4EngineServer:
         self.lifecycle_lock = threading.Lock()
         self._unloading = False
         self.last_stats: dict[str, Any] = {}
+        self._vit_lock = threading.Lock()
+        self._vit_cache: dict[str, tuple[np.ndarray, tuple[int, int, int]]] = {}
 
         self.dec: Qwen4MAXDecoder | None = self._create_decoder()
         self.tok = Qwen4GGUFTokenizer(self.dec.loader)
@@ -594,6 +597,7 @@ class Qwen4EngineServer:
         self,
         prompt_ids: list[int],
         has_images: bool,
+        image_hashes: list[str] | None = None,
         timeout: float = 300.0,
         cancel_check: Callable[[], bool] | None = None,
     ) -> tuple[Qwen4MAXDecoder, int, int]:
@@ -614,7 +618,9 @@ class Qwen4EngineServer:
                     raise _RequestCancelled()
                 if self.dec is not dec or self._unloading:
                     continue
-                slot_id, matched_len = select_slot_candidate(dec.slots, prompt_ids=prompt_ids, has_images=has_images)
+                slot_id, matched_len = select_slot_candidate(
+                    dec.slots, prompt_ids=prompt_ids, has_images=has_images, image_hashes=image_hashes
+                )
                 s = dec.slots[slot_id]
                 s.in_use = True
                 s.last_used = time.monotonic()
@@ -645,7 +651,45 @@ class Qwen4EngineServer:
         think_end_id = self.tok.vocab.get("</think>")
         loop_det = ThinkLoopDetector(in_think=start_in_think, think_end_id=think_end_id)
 
-        dec, slot_id, matched_len = self._acquire_slot_blocking(prompt_ids, has_images=has_images, cancel_check=cancel_check)
+        img_hashes: list[str] = []
+        embs: list[np.ndarray] = []
+        grids: list[tuple[int, int, int]] = []
+        t_vit = 0.0
+        if images:
+            t_v0 = time.perf_counter()
+            assert formatted_prompt is not None
+            for img in images:
+                h = hashlib.sha256()
+                h.update(f"{img.mode}|{img.size[0]}x{img.size[1]}|".encode("ascii"))
+                h.update(img.tobytes())
+                ih = h.hexdigest()[:16]
+                img_hashes.append(ih)
+                with self._vit_lock:
+                    cached = self._vit_cache.get(ih)
+                if cached is None:
+                    if cancel_check is not None and cancel_check():
+                        raise _RequestCancelled()
+                    dec_enc = self.ensure_loaded()
+                    assert dec_enc.vision is not None
+                    with self.lock:
+                        with self._vit_lock:
+                            cached = self._vit_cache.get(ih)
+                        if cached is None:
+                            emb, g_thw = dec_enc.vision.encode_image(img)
+                            cached = (emb, g_thw)
+                            with self._vit_lock:
+                                if len(self._vit_cache) >= 32:
+                                    self._vit_cache.pop(next(iter(self._vit_cache)))
+                                self._vit_cache[ih] = cached
+                embs.append(cached[0])
+                grids.append(cached[1])
+            expanded_prompt = expand_vision_placeholders(formatted_prompt, grids)
+            prompt_ids = self.tok.encode(expanded_prompt)
+            t_vit = time.perf_counter() - t_v0
+
+        dec, slot_id, matched_len = self._acquire_slot_blocking(
+            prompt_ids, has_images=has_images, image_hashes=img_hashes or None, cancel_check=cancel_check
+        )
         use_mtp = dec.enable_mtp and max_tokens >= 2
         prefill_done = False
 
@@ -668,25 +712,22 @@ class Qwen4EngineServer:
 
                 t_pre0 = time.perf_counter()
                 if images:
-                    assert dec.vision is not None and formatted_prompt is not None
-                    embs: list[np.ndarray] = []
-                    grids: list[tuple[int, int, int]] = []
-                    for img in images:
-                        emb, g_thw = dec.vision.encode_image(img)
-                        embs.append(emb)
-                        grids.append(g_thw)
-                    expanded_prompt = expand_vision_placeholders(formatted_prompt, grids)
-                    prompt_ids = self.tok.encode(expanded_prompt)
-                    logits0 = dec.prefill_multimodal(
-                        prompt_ids, embs, grids, sync_mtp=use_mtp, yield_hook=_yield_gpu
-                    )
+                    if self.enable_prefix_cache:
+                        logits0, cache_info = dec.prefill_multimodal_cached(
+                            prompt_ids, embs, grids, img_hashes, sync_mtp=use_mtp, yield_hook=_yield_gpu
+                        )
+                    else:
+                        dec.reset_state(shrink_kv=False)
+                        logits0 = dec.prefill_multimodal(
+                            prompt_ids, embs, grids, sync_mtp=use_mtp, yield_hook=_yield_gpu
+                        )
+                        cache_info = {
+                            "hit_type": "multimodal",
+                            "cached_tokens": 0,
+                            "prefilled_tokens": len(prompt_ids),
+                            "total_prompt_tokens": len(prompt_ids),
+                        }
                     assert logits0 is not None
-                    cache_info = {
-                        "hit_type": "multimodal",
-                        "cached_tokens": 0,
-                        "prefilled_tokens": len(prompt_ids),
-                        "total_prompt_tokens": len(prompt_ids),
-                    }
                 elif self.enable_prefix_cache:
                     logits0, cache_info = dec.prefill_cached(prompt_ids, sync_mtp=use_mtp, yield_hook=_yield_gpu)
                 else:
@@ -700,7 +741,7 @@ class Qwen4EngineServer:
                     }
                 dec.dev.synchronize()
                 prefill_done = True
-                t_pre = time.perf_counter() - t_pre0
+                t_pre = (time.perf_counter() - t_pre0) + t_vit
                 slot_pos = dec.pos
                 slot_kv_cap = dec.kv_cap
                 if cancel_check is not None and cancel_check():

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from modular_lab.models.qwen4.decoder import Qwen4MAXDecoder, _compute_mef_fingerprint, select_slot_candidate
+from modular_lab.models.qwen4.decoder import IMAGE_PAD_ID, Qwen4MAXDecoder, _compute_mef_fingerprint, select_slot_candidate
 from modular_lab.models.qwen4.server import (
     SupervisorServer,
     _pick_free_port,
@@ -27,6 +27,7 @@ class _MockSlot:
     last_used: float = 0.0
     has_images: bool = False
     history_tokens: list[int] = field(default_factory=list)
+    image_hashes: list[str] = field(default_factory=list)
     checkpoints: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -54,10 +55,10 @@ class TestSlotsAndSnapshots(unittest.TestCase):
         self.assertEqual(sid, 1)
         self.assertEqual(match, 5)
 
-        # 3) Multimodal requests bypass text prefix affinity and pick LRU idle slot
+        # 3) Multimodal request with pure-text shared prefix reuses matching text checkpoint
         sid_vis, match_vis = select_slot_candidate(slots, prompt_ids=[10, 20, 30, 40, 50, 60], has_images=True)
-        self.assertEqual(sid_vis, 3)
-        self.assertEqual(match_vis, 0)
+        self.assertEqual(sid_vis, 1)
+        self.assertEqual(match_vis, 5)
 
         # 4) Busy slots are skipped; when all busy, RuntimeError is raised
         slots[3].in_use = True
@@ -67,6 +68,40 @@ class TestSlotsAndSnapshots(unittest.TestCase):
             s.in_use = True
         with self.assertRaises(RuntimeError):
             select_slot_candidate(slots, prompt_ids=[1, 2])
+
+    def test_select_slot_multimodal_prefix_affinity(self):
+        img = IMAGE_PAD_ID
+        slots = [
+            _MockSlot(
+                0,
+                kv_cap=16384,
+                last_used=10.0,
+                has_images=True,
+                history_tokens=[1, img, img, 2, 3],
+                image_hashes=["hashA"],
+                checkpoints=[{"tokens": [1, img, img, 2], "image_hashes": ["hashA"]}],
+            ),
+            _MockSlot(1, kv_cap=4096, last_used=2.0),
+        ]
+        # Matching image hash reuses live multimodal slot 0
+        sid, match = select_slot_candidate(
+            slots, prompt_ids=[1, img, img, 2, 3, 4], has_images=True, image_hashes=["hashA"]
+        )
+        self.assertEqual((sid, match), (0, 5))
+
+        # Differing image hash rejects slot 0 and picks LRU slot 1
+        sid_miss, match_miss = select_slot_candidate(
+            slots, prompt_ids=[1, img, img, 2, 3, 4], has_images=True, image_hashes=["hashB"]
+        )
+        self.assertEqual((sid_miss, match_miss), (1, 0))
+
+        # Prefix ending mid-image-span cannot match checkpoint
+        slots[0].checkpoints = [{"tokens": [1, img], "image_hashes": []}]
+        slots[0].history_tokens = [1, img]
+        sid_mid, match_mid = select_slot_candidate(
+            slots, prompt_ids=[1, img, img, 2], has_images=True, image_hashes=["hashA"]
+        )
+        self.assertEqual((sid_mid, match_mid), (1, 0))
 
     def test_snapshot_path_traversal_rejected(self):
         with tempfile.TemporaryDirectory() as td:
